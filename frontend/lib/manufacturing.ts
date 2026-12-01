@@ -17,15 +17,41 @@ export function scopedRows(rows: CostRow[], scope: string): CostRow[] {
   });
 }
 export function categoryOf(data?: AIExtraction | null): string {
-  if (data?.manufacturing_category) return data.manufacturing_category;
-  const form = data?.engineering_intelligence?.part_form || data?.part_form;
+  const selected = data?.manufacturing_category;
+  if (selected && categories.includes(selected) && selected !== 'Review Required') return selected;
+  if (data?.manual_review_fields?.manufacturing_category) return 'Review Required';
+  const form = data?.part_form && data.part_form !== 'Unknown' ? data.part_form : data?.engineering_intelligence?.part_form;
   const primary = data?.primary_manufacturing_type || data?.engineering_intelligence?.primary_manufacturing_type;
   if (form === 'Assembly') return 'Assembly';
   if (form === 'Tube / Pipe' || primary === 'Tube / Pipe Fabrication') return 'Piping';
   if (form === 'Sheet' || form === 'Enclosure / Cover' || primary === 'Sheet-Metal Fabrication' || data?.bends?.length) return 'Sheet Metal';
   if (form === 'Plate') return 'Plate Fabrication';
   if (form === 'Frame') return 'Structural Fabrication';
+  if (form === 'Standard Part' || primary === 'Purchased / Standard Part') return 'Standard Components';
+  if (form === 'Casting') return 'Casting';
+  if (form === 'Shaft / Cylindrical') return 'Turning';
+  if (['Block / Prismatic','Flange','Gear'].includes(form || '')) return 'CNC Machining';
   if (primary === 'CNC Turning') return 'Turning';
   if (primary === 'CNC Milling' || primary === 'General Machining') return 'CNC Machining';
-  return categories.includes(primary || '') ? primary! : 'Review Required';
+  if (primary && categories.includes(primary) && primary !== 'Review Required') return primary;
+  // A specific product name can support a provisional classification, but
+  // generic file types or geometry-free failures cannot establish a category.
+  const title = String(data?.description || '').replace(/_/g,' ');
+  const patterns: [string, RegExp][] = [
+    ['Piping', /\b(?:tube|pipe|piping|pipe spool)\b/i],
+    ['Sheet Metal', /\b(?:sheet[ -]metal|flat pattern|bent sheet)\b/i],
+    ['Plate Fabrication', /\b(?:plate blank|plate fabrication)\b/i],
+    ['Turning', /\b(?:turned shaft|cnc turning|lathe)\b/i],
+    ['CNC Machining', /\b(?:cnc machining|cnc milling|milled block)\b/i],
+    ['Structural Fabrication', /\b(?:structural frame|structural fabrication)\b/i],
+    ['Pressure Vessel & Tank', /\b(?:pressure vessel|tank fabrication)\b/i],
+    ['Casting', /\b(?:casting|cast blank)\b/i],
+    ['Forging', /\b(?:forging|forged billet)\b/i],
+    ['Extrusion', /\b(?:extrusion|extruded profile)\b/i],
+    ['Additive Manufacturing', /\b(?:additive manufacturing|3d printed)\b/i],
+    ['Standard Components', /\b(?:standard component|purchased part)\b/i],
+    ['Assembly', /\b(?:assembly drawing|general arrangement)\b/i],
+  ];
+  const matches = patterns.filter(([,pattern]) => pattern.test(title));
+  return matches.length === 1 ? matches[0][0] : 'Review Required';
 }

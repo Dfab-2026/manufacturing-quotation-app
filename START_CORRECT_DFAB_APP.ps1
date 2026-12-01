@@ -1,4 +1,5 @@
 Write-Host "Starting DFAB Manufacturing Quotation frontend..." -ForegroundColor Cyan
 Set-Location "$PSScriptRoot\frontend"
-if (-not (Test-Path "node_modules")) { npm install }
+npm run release:install -- --if-needed
+if ($LASTEXITCODE -ne 0) { throw "Frontend dependency installation failed (exit $LASTEXITCODE)." }
 npm run dev

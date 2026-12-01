@@ -1,0 +1,4 @@
+import test from 'node:test';import assert from 'node:assert/strict';import {readFileSync} from 'node:fs';
+const p=readFileSync(new URL('../app/page.tsx',import.meta.url),'utf8');
+test('history selection scoped to current filter and explicit confirmation',()=>{assert.match(p,/filtered\.filter\(q => selected\.has\(q.id\)\)/);assert.match(p,/new Set\(filtered\.map\(q => q.id\)\)/);assert.match(p,/onBulkDelete\(selectedVisible\)/);assert.match(p,/deleteQuoteTarget.length > 0/);assert.equal((p.match(/onBulkDelete=\{/g)||[]).length,1);});
+test('bulk deletion serialized with partial failure reporting and local cleanup',()=>{const f=p.slice(p.indexOf('const confirmDeleteSavedQuote'),p.indexOf('const confirmRateMasterSave'));assert.match(f,/for \(const quote of targets\)/);assert.match(f,/await api.deleteQuote/);assert.match(f,/failed.push\(quote.id\)/);assert.match(f,/Failed \(retained\)/);assert.match(f,/finally \{ historyDeleteLock.current = false/);});

@@ -4,7 +4,7 @@ import pymupdf as fitz
 import pytest
 from fastapi.testclient import TestClient
 
-from app.main import _local_fastapi_engineering_extract, app
+from app.main import _local_fastapi_engineering_extract, app, EXTRACTION_PIPELINE_VERSION
 from app.extraction.product_regions import source_text
 
 
@@ -59,7 +59,7 @@ def test_api_uses_new_extraction_version_and_preserves_real_fields(monkeypatch):
     result = response.json()
     assert result['drawing']['thickness_mm'] == pytest.approx(2)
     assert '316' in result['drawing']['material']
-    assert result['ai_raw']['extraction_meta']['pipeline_version'].startswith('fastapi-product-regions-v')
+    assert result['ai_raw']['extraction_meta']['pipeline_version'] == EXTRACTION_PIPELINE_VERSION
 
 
 def test_split_title_block_cells_yield_material_and_stated_weight():

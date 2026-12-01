@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 /** @type {import('next').NextConfig} */
 const defaultFastApiUrl = process.env.VERCEL
   ? "https://ai-quotation-api.onrender.com"
@@ -5,6 +6,7 @@ const defaultFastApiUrl = process.env.VERCEL
 const fastApiInternalUrl = (process.env.FASTAPI_INTERNAL_URL || defaultFastApiUrl).replace(/\/$/, "");
 
 const nextConfig = {
+  turbopack: { root: fileURLToPath(new URL(".", import.meta.url)) },
   reactStrictMode: true,
   poweredByHeader: false,
   compress: true,

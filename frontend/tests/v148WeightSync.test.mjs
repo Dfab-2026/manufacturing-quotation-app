@@ -1,0 +1,6 @@
+import test from 'node:test';import assert from 'node:assert/strict';
+import {reviewWeights} from '../lib/reviewCosting.ts';
+const drawing={description:'Tube assembly',material:'SS316',weight_kg:7.67,quantity:2,thickness_mm:2};
+test('positive detection without source remains available',()=>{let r=reviewWeights({},drawing,'Piping');assert.equal(r.effective,7.67);assert.equal(r.source,'Detected weight — unverified');assert.equal(reviewWeights({weight_source:'detected_unverified',weight_kg:7.67},drawing,'Piping').effective,7.67)});
+test('printed weight and explicit manual correction remain authoritative',()=>{const raw={drawing_stated_weight_kg:7.67,weight_kg:7.67,weight_source:'drawing_stated'};assert.equal(reviewWeights(raw,drawing).effective,7.67);const r=reviewWeights({...raw,weight_source:'manual',manual_review_fields:{weight_kg:true}},{...drawing,weight_kg:8});assert.equal(r.effective,8);assert.equal(r.printed,7.67)});
+test('unknown detection is not reused after geometry changes or conflict',()=>{assert.equal(reviewWeights({weight_kg:7.67,manual_review_fields:{length_mm:true}},drawing).effective,0);assert.equal(reviewWeights({weight_kg:7.67,conflicting_fields:['weight']},drawing).effective,0)});

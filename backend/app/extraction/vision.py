@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import re
 
 import os
 from pathlib import Path
@@ -313,6 +314,12 @@ def _gemini_model() -> str:
     # Kept for health/config reporting compatibility.
     return _gemini_model_candidates()[0]
 
+def needs_focused_weight_check(extracted_text: str, weight_kg: Optional[float]) -> bool:
+    """Only use a second visual pass for sparse/scanned pages, a printed mass label, or an unproven candidate."""
+    text=str(extracted_text or '').strip()
+    return bool(weight_kg) or len(text)<100 or bool(re.search(r'\b(?:weight|mass|wt)\b',text,re.I))
+
+
 def detect_printed_weight_from_image(image_bytes: bytes) -> PrintedWeightDetection:
     """
     Focused second-pass reader for title blocks.
@@ -566,7 +573,7 @@ Important:
             has_proven_weight = bool(result.get("weight_kg")) and bool(weight_evidence)
 
             focused_weight_image = weight_crop_bytes or title_crop_bytes
-            if not has_proven_weight and focused_weight_image:
+            if not has_proven_weight and focused_weight_image and needs_focused_weight_check(extracted_pdf_text, result.get("weight_kg")):
                 try:
                     focused = detect_printed_weight_from_image(focused_weight_image)
                     if focused.found and focused.weight_kg and focused.weight_kg > 0 and focused.confidence >= 50:

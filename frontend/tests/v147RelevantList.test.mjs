@@ -1,0 +1,7 @@
+import test from 'node:test';import assert from 'node:assert/strict';
+import {cleanExtractedFeatures,costInputMissing} from '../lib/costRelevance.ts';
+import {showCostFeature} from '../lib/costSheetVisibility.ts';
+import {reviewFeatureRows} from '../lib/reviewFeatures.ts';
+test('literal zero features omitted, unknown and positive retained',()=>{const data={holes:[{quantity:0},{quantity:'0'},{quantity:null},{quantity:3}],bends:[{quantity:0}],stock_id_mm:0};const clean=cleanExtractedFeatures(data);assert.equal(clean.holes.length,2);assert.equal(clean.bends.length,0);assert.equal(clean.stock_id_mm,0);assert.equal(data.holes.length,4);assert.equal(showCostFeature(data,'Piping','bends'),false);});
+test('real costs require positive quantity and rate and a unit',()=>{const row={costingQty:2,rate:20,unit:'each'};assert.equal(costInputMissing(row),false);for(const change of [{costingQty:0},{rate:0},{unit:''},{rate:NaN}])assert.equal(costInputMissing({...row,...change}),true);});
+test('zero optional feature removes automatic row but preserves manual override',()=>{const row={id:'ai-holes',category:'PROCESS',item:'Drilling',costingQty:2,unit:'hole',rate:5,cost:10};const data={manufacturing_category:'Piping',holes:[{quantity:0}]};const drawing={quantity:1};assert.equal(reviewFeatureRows([row],data,drawing,'Complete manufacturing',[]).length,0);assert.equal(reviewFeatureRows([{...row,manualQuantity:true}],data,drawing,'Complete manufacturing',[]).length,1);});

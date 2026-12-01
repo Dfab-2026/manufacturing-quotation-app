@@ -33,6 +33,9 @@ def clean_dimensions(rows):
     def compatible(a,b):
         # Different explicit tolerances, entity handles and feature quantities
         # are physical evidence, not duplicates.
+        if name(a) in ('outer diameter','inner diameter') and name(b)==name(a):
+            for k in ('page','component_id','section_id'):
+                if a.get(k) is not None and b.get(k) is not None and a[k]!=b[k]: return False
         for k in ('tolerance','source_handle','kind'):
             if a.get(k) and b.get(k) and a[k]!=b[k]: return False
         return not (quantity(a)>1 and quantity(b)>1 and quantity(a)!=quantity(b))

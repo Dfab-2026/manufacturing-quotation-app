@@ -27,6 +27,8 @@ def manufacturing_category(data, intelligence):
     if form == 'Tube / Pipe' or primary == 'Tube / Pipe Fabrication': return 'Piping'
     if re.search(r'\b(?:pressure vessel|tank)\b', desc, re.I): return 'Pressure Vessel & Tank'
     if form == 'Frame': return 'Structural Fabrication'
+    if form == 'Standard Part' or primary == 'Purchased / Standard Part': return 'Standard Components'
+    if form == 'Casting': return 'Casting'
     if form in ('Sheet', 'Enclosure / Cover') or primary == 'Sheet-Metal Fabrication' or data.get('bends'): return 'Sheet Metal'
     if form == 'Plate': return 'Plate Fabrication'
     if primary in ('Casting', 'Forging', 'Extrusion', 'Additive Manufacturing'): return primary

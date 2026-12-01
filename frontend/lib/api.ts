@@ -18,14 +18,24 @@ import type {
   PremiumEstimate
 } from "./types";
 
+import { HistoryRefresh } from "./historyRefresh";
 import { resolveApiRouting } from "./apiRouting";
 
 function routing() {
+  if (process.env.NEXT_PUBLIC_PRIVATE_GATEWAY === "true") {
+    return { primary: "/backend-api", targets: ["/backend-api"] };
+  }
   return resolveApiRouting(
     typeof window !== "undefined" ? window.location.hostname : "",
     process.env.NEXT_PUBLIC_API_BASE_URL || "",
     process.env.NEXT_PUBLIC_FASTAPI_URL || ""
   );
+}
+
+export class ApiRequestError extends Error {
+  readonly status:number;
+  readonly retryAfterMs:number;
+  constructor(message:string,status:number,retryAfterMs:number) {super(message);this.status=status;this.retryAfterMs=retryAfterMs;}
 }
 
 async function parseErrorResponse(response: Response): Promise<Error> {
@@ -39,17 +49,17 @@ async function parseErrorResponse(response: Response): Promise<Error> {
       message = raw;
     }
   }
-  return new Error(message);
+  return new ApiRequestError(message, response.status, Math.max(0, Number(response.headers.get("Retry-After")) || 0) * 1000);
 }
 
-async function postAnalyzeTo(base: string, file: File, forceAI: boolean, timeoutMs = 300000): Promise<AnalysisResponse> {
+async function postAnalyzeTo(base: string, file: File, forceAI: boolean, timeoutMs = 300000, category = "", quantity = 0): Promise<AnalysisResponse> {
   const controller = new AbortController();
   const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
   const form = new FormData();
   form.append("file", file);
 
   try {
-    const response = await fetch(`${base}/api/analyze?force_ai=${forceAI ? "true" : "false"}`, {
+    const response = await fetch(`${base}/api/analyze?force_ai=${forceAI ? "true" : "false"}${category ? `&category=${encodeURIComponent(category)}&order_quantity=${encodeURIComponent(String(quantity))}` : ""}`, {
       method: "POST",
       body: form,
       signal: controller.signal
@@ -76,19 +86,7 @@ async function request(url: string, init?: RequestInit, timeoutMs = 45000): Prom
       signal: init?.signal || controller.signal
     });
 
-    if (!response.ok) {
-      let message = `Request failed (${response.status})`;
-      const raw = await response.text();
-      if (raw.trim()) {
-        try {
-          const body = JSON.parse(raw);
-          message = body?.detail || body?.message || message;
-        } catch {
-          message = raw;
-        }
-      }
-      throw new Error(message);
-    }
+    if (!response.ok) throw await parseErrorResponse(response);
 
     return response;
   } catch (error) {
@@ -182,15 +180,15 @@ export async function analyzeCad(payload: {
     cylindrical_diameters_mm?: number[];
     thread_labels?: string[];
   };
-}) {
+}, category = "", quantity = 0) {
   // CAD analysis must use the same direct-to-FastAPI production path as PDF
   // analysis. Routing only through the Next.js/Vercel rewrite makes STEP/STP
   // and other model formats fail whenever FASTAPI_INTERNAL_URL is unavailable
   // in the frontend deployment.
-  return postJsonResilient<AnalysisResponse>("/api/analyze-cad", payload, 30000);
+  return postJsonResilient<AnalysisResponse>(`/api/analyze-cad${category ? `?category=${encodeURIComponent(category)}&order_quantity=${encodeURIComponent(String(quantity))}` : ""}`, payload, 30000);
 }
 
-export async function analyzeCadFile(file: File, browserSummary: unknown) {
+export async function analyzeCadFile(file: File, browserSummary: unknown, category = "", quantity = 0) {
   const targets = routing().targets;
   let lastError: unknown = null;
 
@@ -202,7 +200,7 @@ export async function analyzeCadFile(file: File, browserSummary: unknown) {
     form.append("browser_summary", JSON.stringify(browserSummary || {}));
 
     try {
-      const response = await fetch(`${target}/api/analyze-cad-file`, {
+      const response = await fetch(`${target}/api/analyze-cad-file${category ? `?category=${encodeURIComponent(category)}&order_quantity=${encodeURIComponent(String(quantity))}` : ""}`, {
         method: "POST",
         body: form,
         signal: controller.signal
@@ -223,7 +221,7 @@ export async function analyzeCadFile(file: File, browserSummary: unknown) {
     : new Error("FastAPI STEP B-Rep analyzer did not return a valid response.");
 }
 
-export async function analyzeDrawing(file: File, forceAI = false) {
+export async function analyzeDrawing(file: File, forceAI = false, category = "", quantity = 0) {
   // Use the same backend as rates, history and review. Local requests never
   // fall through to the shared production database.
   const targets = routing().targets;
@@ -247,7 +245,7 @@ export async function analyzeDrawing(file: File, forceAI = false) {
             globalThis.clearTimeout(warmTimer);
           }
         }
-        return await postAnalyzeTo(target, file, forceAI, 240000);
+        return await postAnalyzeTo(target, file, forceAI, 240000, category, quantity);
       } catch (error) {
         lastError = error;
         const transient = error instanceof TypeError ||
@@ -298,7 +296,7 @@ export async function calculateQuote(
   });
 }
 
-export async function getSettings() { return j<Settings>("/api/settings"); }
+export async function getSettings(onSource?:(source:string)=>void) { const response=await request("/api/settings");onSource?.(response.headers.get("X-Settings-Source")||"live");return response.json() as Promise<Settings>; }
 export async function saveSettings(value: Settings) {
   return j<Settings>("/api/settings", {
     method: "PUT",
@@ -307,7 +305,7 @@ export async function saveSettings(value: Settings) {
   });
 }
 
-export async function getRates() { return j<RateItem[]>("/api/rates"); }
+export async function getRates(onSource?:(source:string)=>void) { const response=await request("/api/rates");onSource?.(response.headers.get("X-Rate-Master-Source")||"live");return response.json() as Promise<RateItem[]>; }
 export async function restoreDefaultRates() {
   return j<RateItem[]>("/api/rates/restore-defaults", {
     method: "POST"
@@ -418,6 +416,19 @@ export async function exportBomPdf(report: BomReport) {
 }
 
 export async function getDatasetStats() { return j<DatasetStats>("/api/dataset/stats"); }
+export async function captureDrawingCandidate(file: File, analysis: {file_hash:string; extraction_id:string; ai_raw?:unknown}, drawing: DrawingDetails) {
+  const form = new FormData();
+  form.append("file",file);
+  form.append("file_hash",analysis.file_hash);
+  form.append("extraction_id",analysis.extraction_id);
+  form.append("drawing_json",JSON.stringify(drawing));
+  form.append("ai_raw_json",JSON.stringify(analysis.ai_raw || {}));
+  return j<{status:string}>("/api/dataset/candidates",{method:"POST",body:form},120000);
+}
+export async function exportDrawingCandidates() {
+  await dl(await request("/api/dataset/candidates/export",undefined,120000),"drawing_candidates.zip");
+}
+
 export async function sendTrainingSample(payload: {
   file: File;
   extractionId: string;
@@ -448,7 +459,9 @@ export async function sendTrainingSample(payload: {
     body: form
   });
 }
-export async function getQuotes() {
+const historyRefresh = new HistoryRefresh<QuoteRecord[]>();
+export function getQuotes() { return historyRefresh.run(loadQuotes); }
+async function loadQuotes() {
   const targets = routing().targets;
 
   let lastError: unknown = null;
@@ -464,6 +477,7 @@ export async function getQuotes() {
       if (!response.ok) throw await parseErrorResponse(response);
       return await response.json() as QuoteRecord[];
     } catch (error) {
+      if (error instanceof ApiRequestError && (error.status === 429 || error.status === 503)) throw error;
       lastError = error;
     } finally {
       globalThis.clearTimeout(timer);
@@ -597,7 +611,8 @@ export async function saveBatchQuote(
   customer: string,
   mode: BatchQuoteMode,
   items: BatchQuoteItem[],
-  status = "Draft"
+  status = "Draft",
+  draftIds: string[] = []
 ) {
   return j<{
     mode: BatchQuoteMode;
@@ -607,7 +622,7 @@ export async function saveBatchQuote(
   }>("/api/quotations/batch", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ customer, mode, items, status })
+    body: JSON.stringify({ customer, mode, items, status, draft_ids: draftIds })
   });
 }
 
@@ -682,31 +697,49 @@ export async function downloadWorkspaceFile(sessionId: string, fileId: string) {
   return response.blob();
 }
 
-export async function uploadWorkspaceFile(
-  sessionId: string,
-  file: File,
-  role: "drawing" | "model" = "drawing"
-) {
-  const form = new FormData();
-  form.append("role", role);
-  form.append("file", file);
+type WorkspaceUploadResult = {status:string;id:string;filename:string;role:string;size_bytes:number;file_hash:string};
+let workspaceFileSequence=0;
+const workspaceFileIdentity=new WeakMap<File,string>();
+const workspaceUploads = new Map<string, Promise<WorkspaceUploadResult>>();
+const workspaceUploadSuccess = new Map<string, WorkspaceUploadResult>();
+const workspaceHashPromises = new WeakMap<File,Promise<string>>();
+let workspaceUploadPauseUntil=0;
+let workspaceUploadPauseError:ApiRequestError|undefined;
 
-  return j<{
-    status: string;
-    id: string;
-    filename: string;
-    role: string;
-    size_bytes: number;
-    file_hash: string;
-  }>(
-    `/api/workspaces/${encodeURIComponent(sessionId)}/files`,
-    { method: "POST", body: form },
-    120000
-  );
+export async function uploadWorkspaceFile(sessionId:string,file:File,role:"drawing"|"model"="drawing") {
+  // Hash the exact source, not just filename or timestamp. Share the in-flight
+  // request between instant upload and autosave, including concurrent callers.
+  let hash: string;
+  if(globalThis.crypto?.subtle) {
+    let pendingHash=workspaceHashPromises.get(file);
+    if(!pendingHash){pendingHash=file.arrayBuffer().then(bytes=>crypto.subtle.digest("SHA-256",bytes)).then(digest=>Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,"0")).join(""));workspaceHashPromises.set(file,pendingHash);}
+    hash=await pendingHash;
+  } else {
+    // Object identity is safe for coalescing this File, never assume same metadata means same bytes.
+    hash=workspaceFileIdentity.get(file)||`object-${++workspaceFileSequence}`;
+    workspaceFileIdentity.set(file,hash);
+  }
+  const key = JSON.stringify([routing().primary,sessionId,hash,file.name,file.type,role]);
+  const saved = workspaceUploadSuccess.get(key);
+  if(saved) return saved;
+  const pending = workspaceUploads.get(key);
+  if(pending) return pending;
+  if(Date.now()<workspaceUploadPauseUntil && workspaceUploadPauseError) throw new ApiRequestError(workspaceUploadPauseError.message,workspaceUploadPauseError.status,workspaceUploadPauseUntil-Date.now());
+  const form = new FormData();
+  form.append("role", role); form.append("file", file);
+  const operation = j<WorkspaceUploadResult>(`/api/workspaces/${encodeURIComponent(sessionId)}/files`,{method:"POST",body:form},120000)
+    .then(result=>{workspaceUploadSuccess.set(key,result);if(workspaceUploadSuccess.size>256) workspaceUploadSuccess.delete(workspaceUploadSuccess.keys().next().value!);return result;})
+    .catch(error=>{if(error instanceof ApiRequestError && (error.status===429||error.status===503)){workspaceUploadPauseUntil=Date.now()+Math.max(60000,error.retryAfterMs);workspaceUploadPauseError=error;}throw error;})
+    .finally(()=>workspaceUploads.delete(key));
+  workspaceUploads.set(key,operation);
+  return operation;
 }
 
 
 export async function deleteWorkspaceSession(sessionId: string) {
+  // Let in-flight direct upload requests finish before the intentional delete.
+  await Promise.allSettled(Array.from(workspaceUploads.entries()).filter(([key])=>JSON.parse(key)[1]===sessionId).map(([,job])=>job));
+  for(const key of workspaceUploadSuccess.keys()) if(JSON.parse(key)[1]===sessionId) workspaceUploadSuccess.delete(key);
   return j<{ status: string; id: string }>(
     `/api/workspaces/${encodeURIComponent(sessionId)}`,
     { method: "DELETE" },
@@ -741,3 +774,25 @@ export async function savePremiumApproval(payload: { quote_id?: string; drawing_
 export async function getPremiumKpis() {
   return j<{ quotes: number; total_value: number; won: number; win_rate: number; actual_samples: number; approval_events: number }>("/api/premium/kpis", undefined, 8000);
 }
+
+// Manufacturing knowledge and explicitly approved reference/benchmark records.
+export type LearningCategory = {name:string;stock_form:string;fields:string[];operations:string[];rule:string};
+export type LearningEvaluation = {fields:{field:string;expected:string|number;actual:string|number|null;status:string}[];matched:number;total:number;accuracy_percent:number|null;evaluated_at?:string;source?:string};
+export type LearningSample = {file_hash:string;filename:string;category:string;purpose:"reference"|"benchmark";status:string;expected:Record<string,string|number>;allow_ai_reference:boolean;updated_at:string;evaluation?:LearningEvaluation};
+export type LearningCatalog = {version:string;categories:LearningCategory[];materials:{name:string;density_kg_m3:number}[];drawing_types:string[];symbols:Record<string,string>;process_cost_basis:Record<string,string>;quality_rule:string};
+export type StockResult={blank_weight_kg:number;purchasing_weight_kg:number;recoverable_scrap_kg:number;gross_material_cost:number;scrap_credit:number;net_material_cost:number;order_material_cost:number;quantity:number;status:string};
+export async function getLearningCatalog(){return j<LearningCatalog>("/api/learning/catalog");}
+export async function getLearningSamples(){return j<{samples:LearningSample[];limit:number;version:string}>("/api/learning/samples");}
+export async function approveLearningSample(file:File,category:string,expected:Record<string,string|number>,purpose:string,allowAI:boolean,expectedHash=""){
+ const body=new FormData();body.append("file",file);body.append("category",category);body.append("expected_json",JSON.stringify(expected));body.append("purpose",purpose);body.append("confirmed","true");body.append("allow_ai_reference",String(allowAI));body.append("expected_hash",expectedHash);
+ return j<LearningSample>("/api/learning/samples",{method:"POST",body},120000);
+}
+export async function revokeLearningSample(hash:string){return j<LearningSample>(`/api/learning/samples/${encodeURIComponent(hash)}/revoke`,{method:"POST"});}
+export async function evaluateLearningSample(file:File){const body=new FormData();body.append("file",file);return j<LearningEvaluation>("/api/learning/evaluate",{method:"POST",body},300000);}
+export async function calculateLearningStock(payload:unknown){return j<StockResult>("/api/learning/stock-calculation",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});}
+
+export type IntegrationProvider = 'openai'|'gemini'|'groq'|'ocr_space'|'google_cloud_vision';
+export type IntegrationProbe = {provider:IntegrationProvider;status:string;detail:string;model?:string;elapsed_ms?:number;cached?:boolean};
+export type FirebaseQuotaStatus={circuit:string;retry_after_seconds?:number;remote_operations?:number;blocked_operations?:number;quota_errors?:number;cache_hits?:number;stale_cache_hits?:number;disk_cache_enabled?:boolean;stale_master?:Record<string,number>};
+export function integrationStatus(){return j<{storage_backend:string;database_connected:boolean;external_drawing_processing_allowed:boolean;firebase_quota?:FirebaseQuotaStatus;providers:Record<IntegrationProvider,{configured:boolean;enabled:boolean}>}>("/api/integrations/status");}
+export function testIntegration(provider:IntegrationProvider){return j<IntegrationProbe>(`/api/integrations/${provider}/test`,{method:"POST"},300000);}

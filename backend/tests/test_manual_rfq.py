@@ -17,6 +17,16 @@ def test_laser_quantity_and_bends():
     d=Drawing(drawing_no='',revision='',description='',material='',thickness_mm=2,weight_kg=1,quantity=3)
     assert _estimated_qty_for_process('PROC-BEND','bend',{'bends':[{'quantity':4}]},d)==12
 
-def test_exact_history_no_fuzzy():
+def test_exact_history_no_fuzzy(monkeypatch):
+    # Synthetic exact-match contract, independent of confidential production data.
+    monkeypatch.setattr('app.manual_rfq.reference', lambda: {'TEST-001': {'RM': []}})
+    assert historical_note('TEST-001')
+    assert historical_note('TEST-00') is None
+
+def test_private_reference_integration():
+    import pytest
+    from app.manual_rfq import reference
+    if not reference():
+        pytest.skip('Private historical reference not provisioned; integration remains unverified.')
     assert historical_note('3AUA0000031989')
     assert historical_note('3AUA000003198') is None

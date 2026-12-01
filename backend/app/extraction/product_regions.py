@@ -277,7 +277,11 @@ def source_text(content, filename, optical=()):
         if matches:
             value = min(matches, key=lambda item: item[0])[1]
             typed.append(f'{label}: {value}')
-    result = (text(product), '\n'.join(dict.fromkeys(typed)), text(all_regions), len(excluded))
+    from app.extraction.positioned_fields import recover_split_fields
+    paired_metadata, paired_geometry = recover_split_fields(all_regions, product)
+    result = ('\n'.join(filter(None, [text(product), *paired_geometry])),
+              '\n'.join(dict.fromkeys([*paired_metadata, *typed])),
+              '\n'.join(filter(None, [*paired_metadata, text(all_regions)])), len(excluded))
     if cache_key is not None and sum(len(part) for part in result[:3]) <= _SOURCE_TEXT_CACHE_MAX_CHARS:
         with _SOURCE_TEXT_LOCK:
             _SOURCE_TEXT_CACHE[cache_key] = result
@@ -366,6 +370,148 @@ def field_applicability(data, text):
         states[field]='not_applicable' if explicit or solid else 'review_required'
     return states
 
+
+
+def native_standalone_dimension_callouts(content):
+    """Return conservative standalone native PDF dimension values.
+
+    CAD drawings often print a bare dimension value (for example ``1014``)
+    beside a dimension baseline while the drawing-wide unit is declared in the
+    notes/title block.  OCR is unnecessary when that text is native.  To avoid
+    turning arbitrary drawing numbers into geometry, a bare value is accepted
+    only when it survives the existing product-region partition *and* is close
+    to a real horizontal/vertical vector segment on the same page.  Explicit
+    diameter-symbol callouts remain eligible without that baseline check.
+    """
+    import pymupdf as fitz
+
+    rows = native_regions(content)
+    allowed, _metadata, _excluded = partition(rows)
+    by_page=defaultdict(list)
+    for row in allowed:
+        by_page[int(row.get('page',0))].append(row)
+
+    found=[]
+    seen=set()
+    token=re.compile(r'^\s*(?:[Øø⌀∅]\s*)?(\d+(?:[.,]\d+)?)\s*(?:mm)?\s*$', re.I)
+    with fitz.open(stream=content,filetype='pdf') as doc:
+        page_segments={}
+        for i,page in enumerate(doc):
+            segments=[]
+            try:
+                for path in page.get_drawings():
+                    for item in path.get('items',[]):
+                        if item[0] != 'l':
+                            continue
+                        a,b=item[1]*page.rotation_matrix,item[2]*page.rotation_matrix
+                        if abs(a-b) < 12:
+                            continue
+                        horizontal=abs(a.y-b.y) < .8
+                        vertical=abs(a.x-b.x) < .8
+                        if horizontal or vertical:
+                            segments.append((a,b,horizontal))
+            except Exception:
+                pass
+            page_segments[i]=(page.rect,segments)
+
+        for page_index,page_rows in by_page.items():
+            rect,segments=page_segments.get(page_index,(None,[]))
+            if rect is None or not rect.width or not rect.height:
+                continue
+            for row in page_rows:
+                text=' '.join(str(row.get('text') or '').split()).strip()
+                m=token.fullmatch(text)
+                if not m:
+                    continue
+                try:
+                    value=float(m.group(1).replace(',','.'))
+                except ValueError:
+                    continue
+                if not (0.5 <= value <= 100000):
+                    continue
+                explicit_diameter=bool(re.search(r'[Øø⌀∅]', text))
+                if value <= 9 and not explicit_diameter:
+                    continue
+
+                x0,y0,x1,y1=(float(v) for v in row.get('box',[]))
+                center=fitz.Point((x0+x1)/2*rect.width+rect.x0,(y0+y1)/2*rect.height+rect.y0)
+                backed=explicit_diameter
+                if not backed:
+                    for a,b,horizontal in segments:
+                        if horizontal:
+                            low,high=sorted((a.x,b.x)); offset=abs(center.y-a.y); coord=center.x
+                        else:
+                            low,high=sorted((a.y,b.y)); offset=abs(center.x-a.x); coord=center.y
+                        if low-4 <= coord <= high+4 and offset <= 20:
+                            backed=True
+                            break
+                if not backed:
+                    continue
+
+                key=(round(value,6),page_index,tuple(round(float(v),4) for v in row.get('box',[])))
+                if key in seen:
+                    continue
+                seen.add(key)
+                found.append((value,text))
+    return found
+
+
+def native_oriented_dimension_callouts(content):
+    """Return supported native PDF dimensions with baseline orientation.
+
+    Values are accepted only when the existing product-region partition keeps
+    the text and a nearby horizontal/vertical vector segment supports it.
+    This adds semantics for review-field mapping without weakening the existing
+    false-positive filters.
+    """
+    import pymupdf as fitz
+    rows = native_regions(content)
+    allowed, _metadata, _excluded = partition(rows)
+    by_page=defaultdict(list)
+    for row in allowed:
+        by_page[int(row.get('page',0))].append(row)
+    found=[]; seen=set()
+    token=re.compile(r'^\s*(?P<diam>[Øø⌀∅])?\s*(?P<value>\d+(?:[.,]\d+)?)\s*(?:mm)?\s*$', re.I)
+    with fitz.open(stream=content,filetype='pdf') as doc:
+        for page_index,page_rows in by_page.items():
+            if not (0 <= page_index < len(doc)): continue
+            page=doc[page_index]; rect=page.rect
+            segments=[]
+            try:
+                for path in page.get_drawings():
+                    for item in path.get('items',[]):
+                        if item[0] != 'l': continue
+                        a,b=item[1]*page.rotation_matrix,item[2]*page.rotation_matrix
+                        if abs(a-b) < 12: continue
+                        horizontal=abs(a.y-b.y) < .8
+                        vertical=abs(a.x-b.x) < .8
+                        if horizontal or vertical: segments.append((a,b,'horizontal' if horizontal else 'vertical'))
+            except Exception:
+                pass
+            for row in page_rows:
+                text=' '.join(str(row.get('text') or '').split()).strip(); m=token.fullmatch(text)
+                if not m: continue
+                try: value=float(m.group('value').replace(',','.'))
+                except ValueError: continue
+                if not (0.5 <= value <= 100000): continue
+                explicit_diameter=bool(m.group('diam'))
+                if value <= 9 and not explicit_diameter: continue
+                x0,y0,x1,y1=(float(v) for v in row.get('box',[]))
+                center=fitz.Point((x0+x1)/2*rect.width+rect.x0,(y0+y1)/2*rect.height+rect.y0)
+                best=None
+                for a,b,orientation in segments:
+                    if orientation=='horizontal': low,high=sorted((a.x,b.x)); offset=abs(center.y-a.y); coord=center.x
+                    else: low,high=sorted((a.y,b.y)); offset=abs(center.x-a.x); coord=center.y
+                    if low-4 <= coord <= high+4 and offset <= 20:
+                        score=offset
+                        if best is None or score < best[0]: best=(score,orientation)
+                if best is None and not explicit_diameter: continue
+                orientation = best[1] if best else 'diameter'
+                key=(round(value,6),page_index,tuple(round(float(v),4) for v in row.get('box',[])),orientation)
+                if key in seen: continue
+                seen.add(key)
+                found.append({'value_mm': value, 'callout': text, 'orientation': orientation, 'diameter': explicit_diameter, 'confidence': 88 if best else 90})
+    return found
 
 def vector_dimension_callouts(content):
     """Read standalone native numeric callouts backed by a drawn dimension line.

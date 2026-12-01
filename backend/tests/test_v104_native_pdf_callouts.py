@@ -1,6 +1,6 @@
 import pymupdf
 
-from app.main import _extract_pdf_native_callout_text, _local_fastapi_engineering_extract
+from app.main import _extract_pdf_native_callout_text, _local_fastapi_engineering_extract, EXTRACTION_PIPELINE_VERSION
 
 
 def _pdf_with_rows(rows):
@@ -43,7 +43,7 @@ def test_native_pdf_rejoins_split_engineering_cells_without_ocr():
     assert drawing.weight_kg == 3.52
     assert any(h["quantity"] == 4 and h["diameter_mm"] == 18 for h in raw["holes"])
     assert "LENGTH 188 mm" in preview
-    assert raw["extraction_meta"]["pipeline_version"].endswith("v24-native-pdf-callouts")
+    assert raw["extraction_meta"]["pipeline_version"] == EXTRACTION_PIPELINE_VERSION
 
 
 def test_native_pdf_does_not_promote_sheet_size_to_part_dimensions():

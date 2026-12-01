@@ -2,9 +2,19 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AgGridReact } from "ag-grid-react";
+import SheetRateMaster from "@/components/SheetRateMaster";
 import ModelViewer from "@/components/ModelViewer";
+import IntegrationChecks from "@/components/IntegrationChecks";
+import ManufacturingReview, {ExtractionStatus} from "@/components/ManufacturingReview";
+import ManufacturingLearning, {ReviewLearningApproval} from "@/components/ManufacturingLearning";
+import { cleanExtractedFeatures, costInputMissing, costInputLabel } from "@/lib/costRelevance";
+import { showCostFeature, showCostThickness } from "@/lib/costSheetVisibility";
+import { reviewFeatureRows, purchasedReviewItems, fillMissingStandardRates } from "@/lib/reviewFeatures";
+import {synchronizeReviewDimensions, mergeCostSheetEngineeringEdit,preserveCostSheetMaterialRow} from "@/lib/costSheetReview";
+import { applyStockPricing, normalizeSingleSolidParts, repairMissingMaterialQuantity, fillMissingMaterialRates, resolvedDrawingMaterial, reviewedMaterialRows, stockDensity, matchingRate, reviewText, reviewPositive, stockFields, stockValue, reviewNeedsThickness, simpleReviewThickness, reviewFieldStatus, reviewWeights, reviewMaterialBasis, refreshCategoryPredictions, reviewFieldValue, simpleStockFields } from "@/lib/reviewCosting";
 import { categories, scopes, scopedRows, categoryOf } from "@/lib/manufacturing";
-import DrawingEvidence, { DrawingEvidenceDisclosure } from "@/components/DrawingEvidence";
+import { validQuotationCategory, categoryMismatch, categoryNeedsConfirmation } from "@/lib/quotationCategory";
+import { DrawingEvidenceDisclosure } from "@/components/DrawingEvidence";
 import { estimateStock } from "@/lib/stockEstimate";
 import BomThumbnail from "@/components/BomThumbnail";
 import { dimensionApplicability } from "@/lib/drawingApplicability";
@@ -13,8 +23,10 @@ import {
   inspectCadFile,
   isVisualCadFormat
 } from "@/lib/cad";
-import type { CellValueChangedEvent, ColDef } from "ag-grid-community";
+import {editCostLine} from "@/lib/costLineEdit";
+import type { CellEditRequestEvent, ColDef } from "ag-grid-community";
 import * as api from "@/lib/api";
+import {WorkspaceSyncQueue, type SyncState} from "@/lib/workspaceSync";
 import type {
   AIExtraction,
   AnalysisResponse,
@@ -35,7 +47,7 @@ import type {
 } from "@/lib/types";
 
 type View = "dashboard" | "workflow" | "quotes" | "rates" | "dfm" | "bom" | "dataset" | "settings";
-type RateTab = "MATERIAL" | "PROCESS" | "LABOUR" | "OTHER" | "COMMERCIAL" | "ALL";
+type RateTab = "SHEETS" | "STOCK" | "MATERIAL" | "PROCESS" | "LABOUR" | "OTHER" | "COMMERCIAL" | "ALL";
 
 
 type BatchWorkspace = {
@@ -45,6 +57,8 @@ type BatchWorkspace = {
   drawing: DrawingDetails;
   rows: CostRow[];
   summary: QuoteSummary;
+  finalPriceOverride?: number | null;
+  commercialAmountOverrides?: CommercialAmountOverrides;
 };
 
 
@@ -142,7 +156,7 @@ function signalFromConfidence(value: unknown): Signal {
 
 function costRowSignal(row?: CostRow): Signal {
   if (!row) return "yellow";
-  if (Number(row.rate || 0) <= 0 || row.confidence === "Assumed") return "red";
+  if (costInputMissing(row) || row.confidence === "Assumed") return "red";
   if (row.confidence === "Estimated" || row.rateSource === "Manual Override") return "yellow";
   return "green";
 }
@@ -265,6 +279,8 @@ const WORKSPACE_DATASET_STORE = "workspace-datasets";
 const ACTIVE_DRAFT_KEY = "active-quotation-v085";
 const SUSPENDED_ONGOING_KEY = "suspended-ongoing-quotation-v057";
 const SUSPENDED_ONGOING_BACKUP_KEY = "dfab-suspended-ongoing-backup-v057";
+const ENDED_WORKSPACE_KEY = "dfab-ended-workspace-v131";
+const LOCAL_HISTORY_RECORD_PREFIX = "local-history-record-v131:";
 const LAST_DRAFT_QUOTE_KEY = "dfab-last-draft-quote-id-v060";
 const HISTORY_DRAFT_SNAPSHOT_PREFIX = "history-draft-snapshot:";
 
@@ -760,7 +776,13 @@ function predictedPartWeight(data: AIExtraction | null | undefined, drawing: Dra
 }
 
 function enrichPartSummary(result: AnalysisResponse): AnalysisResponse {
-  const raw: AIExtraction = { ...(result.ai_raw || {}) };
+  const raw: AIExtraction = normalizeSingleSolidParts({ ...(result.ai_raw || {}) });
+  if (raw.review_saved || result.learning_source === "reviewed_memory") return {...result,ai_raw:raw};
+  raw.manufacturing_category = categoryOf(raw);
+  if (raw.assembly_weight_includes_purchased_parts) {
+    // Backend stock costing separates tube and fittings. Never replace it with assembly mass.
+    return {...result, ai_raw:raw};
+  }
 
   // Source-truth cleanup for old drafts/reviews. A previous build wrote the
   // internal 100 mm costing fallback into the visible drawing thickness field.
@@ -927,18 +949,28 @@ function enrichPartSummary(result: AnalysisResponse): AnalysisResponse {
     raw.product_quantity = undefined;
   }
 
+  const unverifiedPdf = Boolean(raw.product_region_policy);
+  const cited = (key:string) => (raw.evidence || []).some(e => String(e.field || '').toLowerCase() === key && String(e.value || '').trim());
+  const reviewDrawingNo = unverifiedPdf && Number(raw.confidence?.drawing_no || 0) < 60 && !cited('drawing_no') ? '' : reviewText(result.drawing.drawing_no);
+  const reviewRevision = unverifiedPdf && Number(raw.confidence?.revision || 0) < 60 && !cited('revision') ? '' : reviewText(result.drawing.revision);
+  const reviewDescription = unverifiedPdf && raw.description_source === 'filename_review_required' && !cited('description') ? '' : reviewText(result.drawing.description);
+  const reviewMaterial = unverifiedPdf && raw.material_source === 'filename_review_required' && !cited('material') ? '' : resolvedDrawingMaterial(material, result.drawing.material);
   const nextDrawing = {
     ...result.drawing,
-    material: [material.family, material.grade, material.specification].filter(Boolean).join(" ") || result.drawing.material,
+    drawing_no: reviewDrawingNo,
+    revision: reviewRevision,
+    description: reviewDescription,
+    material: reviewMaterial,
     thickness_mm: raw.thickness_mm == null ? (staleDefaultThickness ? 0 : result.drawing.thickness_mm) : Number(raw.thickness_mm),
-    weight_kg: raw.weight_kg == null ? result.drawing.weight_kg : Number(raw.weight_kg)
+    weight_kg: Number(reviewPositive(raw.weight_kg)) || Number(reviewPositive(result.drawing.weight_kg)) || 0
   };
 
-  const costingWeightKg = Number(raw.weight_prediction?.total_weight_kg || raw.weight_kg || 0);
+  const costingWeightKg = (raw.assembly_parts?.length || result.rows.filter(row=>row.category==="MATERIAL").length>1) ? 0 : Number(raw.weight_prediction?.total_weight_kg || 0);
   const drawingWeightSource = String((raw.weight_prediction as { source?: string } | undefined)?.source || "") === "drawing_stated";
   let materialApplied = false;
   let nextRows = result.rows.map((row) => {
     if (materialApplied || String(row.category || "").toUpperCase() !== "MATERIAL" || !(costingWeightKg > 0)) return row;
+    if (row.manualQuantity || row.stockUnitWeightKg) {materialApplied=true;return row;}
     materialApplied = true;
     const costingQty = Number(costingWeightKg.toFixed(4));
     const rate = Number(row.rate || 0);
@@ -1018,6 +1050,7 @@ function materialCalculatorErrors(value: MaterialCalculatorState) {
 type PersistedWorkflowDraft = {
   view: View;
   step: number;
+  quotationCategory?: string;
   file: File | null;
   files: File[];
   batchItems: BatchWorkspace[];
@@ -1047,6 +1080,7 @@ type PersistedWorkflowDraft = {
     sourceKey?: string;
   }>;
   remoteQuoteIds?: string[];
+  archived?: boolean;
   datasetId: string;
   datasetName: string;
   batchFailures?: BatchFailure[];
@@ -1134,6 +1168,59 @@ async function saveWorkflowDraft(value: PersistedWorkflowDraft) {
   });
 
   db.close();
+}
+
+// Serialize local workspace writes so a pending autosave cannot resurrect an ended process.
+let localWorkspaceWrites: Promise<unknown> = Promise.resolve();
+function persistLocalWorkspace(value: PersistedWorkflowDraft, archiveRecords: QuoteRecord[] = []) {
+  const run = async () => {
+    const db = await openDraftDatabase();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction([ACTIVE_DRAFT_STORE, WORKSPACE_DATASET_STORE], "readwrite");
+        const active = tx.objectStore(ACTIVE_DRAFT_STORE);
+        const datasets = tx.objectStore(WORKSPACE_DATASET_STORE);
+        const safe = makeOngoingCacheSafe(value);
+        if (value.archived) {
+          active.delete(ACTIVE_DRAFT_KEY);
+          active.delete(SUSPENDED_ONGOING_KEY);
+          for (const record of archiveRecords) {
+            active.put(safe, `${HISTORY_DRAFT_SNAPSHOT_PREFIX}${record.id}`);
+            active.put(record, `${LOCAL_HISTORY_RECORD_PREFIX}${record.id}`);
+          }
+        } else {
+          active.put(safe, ACTIVE_DRAFT_KEY);
+          for(const id of value.remoteQuoteIds||[]) active.put(safe,HISTORY_DRAFT_SNAPSHOT_PREFIX+id);
+        }
+        if (value.datasetId) datasets.put(safe, value.datasetId);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error("Workspace write aborted"));
+      });
+    } finally { db.close(); }
+  };
+  const next = localWorkspaceWrites.catch(() => undefined).then(run);
+  localWorkspaceWrites = next;
+  return next;
+}
+
+async function localHistoryRecords(): Promise<QuoteRecord[]> {
+  const db=await openDraftDatabase();
+  try {return await new Promise<QuoteRecord[]>((resolve,reject)=>{
+    const request=db.transaction(ACTIVE_DRAFT_STORE,"readonly").objectStore(ACTIVE_DRAFT_STORE).openCursor(IDBKeyRange.bound(LOCAL_HISTORY_RECORD_PREFIX,LOCAL_HISTORY_RECORD_PREFIX+"\uffff"));
+    const records:QuoteRecord[]=[];
+    request.onsuccess=()=>{const cursor=request.result;if(cursor){records.push(cursor.value as QuoteRecord);cursor.continue();}else resolve(records);};
+    request.onerror=()=>reject(request.error);
+  });} finally {db.close();}
+}
+async function writeLocalHistoryRecord(id:string,record?:QuoteRecord,removeSnapshot=false) {
+  const db=await openDraftDatabase();
+  try {await new Promise<void>((resolve,reject)=>{
+    const tx=db.transaction(ACTIVE_DRAFT_STORE,"readwrite");const store=tx.objectStore(ACTIVE_DRAFT_STORE);
+    if(record)store.put(record,LOCAL_HISTORY_RECORD_PREFIX+id);else store.delete(LOCAL_HISTORY_RECORD_PREFIX+id);
+    if(removeSnapshot)store.delete(HISTORY_DRAFT_SNAPSHOT_PREFIX+id);
+    tx.oncomplete=()=>resolve();tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||new Error("History write aborted"));
+  });}finally{db.close();}
 }
 
 async function loadWorkflowDraft(): Promise<PersistedWorkflowDraft | null> {
@@ -1367,7 +1454,7 @@ async function loadLatestWorkspaceDataset(): Promise<PersistedWorkflowDraft | nu
   db.close();
 
   const sorted = values
-    .filter((item) => item?.datasetId)
+    .filter((item) => item?.datasetId && !item.archived)
     .sort((a, b) => String(b.savedAt || "").localeCompare(String(a.savedAt || "")));
 
   return sorted.find((item) =>
@@ -1395,7 +1482,7 @@ async function listWorkspaceDatasetSummaries(): Promise<WorkspaceDatasetSummary[
   db.close();
 
   return values
-    .filter((item) => item?.datasetId)
+    .filter((item) => item?.datasetId && !item.archived)
     .map((item) => ({
       datasetId: item.datasetId,
       datasetName: item.datasetName || "Quotation Dataset",
@@ -1423,39 +1510,25 @@ async function deleteWorkspaceDataset(datasetId: string) {
   db.close();
 }
 
-function findAutomaticMaterialRate(rates: RateItem[], materialName: string) {
-  const clean = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-  const target = clean(materialName);
-  if (!target) return null;
-
-  const candidates = rates.filter((rate) => rate.active && rate.category === "MATERIAL" && Number(rate.price || 0) > 0);
-  const exact = candidates.find((rate) => clean(rateChoiceLabel(rate)) === target || clean(rate.name) === target);
-  if (exact) return exact;
-
-  return candidates
-    .map((rate) => {
-      const label = clean(`${rate.name || ""} ${rate.grade || ""}`);
-      const targetTokens = new Set(target.split(" ").filter((token) => token.length > 1));
-      const labelTokens = new Set(label.split(" ").filter((token) => token.length > 1));
-      let score = 0;
-      targetTokens.forEach((token) => { if (labelTokens.has(token)) score += 1; });
-      return { rate, score };
-    })
-    .filter((item) => item.score > 0)
-    .sort((a, b) => b.score - a.score)[0]?.rate || null;
-}
 
 export default function Page() {
   const [view, setView] = useState<View>("dashboard");
   const [sideOpen, setSideOpen] = useState(true);
   const [step, setStep] = useState(1);
+  const [quotationCategory, setQuotationCategory] = useState("");
+  const [pendingCategory, setPendingCategory] = useState("");
+  const categoryReanalysisRef = useRef(false);
+  const editedReviewHashRef = useRef<string | null>(null);
   const [file, setFile] = useState<File | null>(null);
   const [files, setFiles] = useState<File[]>([]);
   const [batchItems, setBatchItems] = useState<BatchWorkspace[]>([]);
   const batchItemsRef = useRef<BatchWorkspace[]>([]);
   // Invalidates asynchronous DFM/BOM callbacks from a quotation that has been ended.
   const artifactLifecycleRef = useRef(0);
+  const categoryArtifactVersionRef = useRef<Record<string,number>>({});
   const processEndedRef = useRef(false);
+  const endingProcessRef = useRef(false);
+  const calculationVersionRef = useRef(0);
   const [batchFailures, setBatchFailures] = useState<BatchFailure[]>([]);
   const [activeBatchId, setActiveBatchId] = useState("");
   const [quoteMode, setQuoteMode] = useState<BatchQuoteMode>("merge");
@@ -1492,11 +1565,12 @@ export default function Page() {
   const quotationPrimaryFileRef = useRef<File | null>(null);
   const quotationModelFileRef = useRef<File | null>(null);
   const quotationSourceFilesRef = useRef<File[]>([]);
-  const remoteWorkspaceFileCacheRef = useRef<Map<string, {
-    id: string; filename: string; mime_type: string; role: string;
-    size_bytes: number; file_hash: string; lastModified?: number; sourceKey?: string;
-  }>>(new Map());
-  const remoteWorkspaceSaveQueueRef = useRef<Map<string, Promise<void>>>(new Map());
+  const [rateCloudStatus,setRateCloudStatus]=useState("unknown");
+  const [workspaceSyncStates,setWorkspaceSyncStates] = useState<Record<string,{state:SyncState;message?:string}>>({});
+  const [localDraftStates,setLocalDraftStates] = useState<Record<string,boolean>>({});
+  const remoteWorkspaceSaveQueueRef = useRef<WorkspaceSyncQueue | null>(null);
+  if (!remoteWorkspaceSaveQueueRef.current) remoteWorkspaceSaveQueueRef.current = new WorkspaceSyncQueue((id,state,message)=>setWorkspaceSyncStates(current=>({...current,[id]:{state,message}})));
+  useEffect(()=>()=>remoteWorkspaceSaveQueueRef.current?.dispose(),[]);
   const activeRemoteQuoteIdsRef = useRef<string[]>([]);
   const [showDfmHistory, setShowDfmHistory] = useState(false);
   const [showBomHistory, setShowBomHistory] = useState(false);
@@ -1514,6 +1588,7 @@ export default function Page() {
   const costSheetSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [fileUrl, setFileUrl] = useState("");
   const [fileUrlSourceFile, setFileUrlSourceFile] = useState<File | null>(null);
+  const premiumVersionRef = useRef(0);
   const [premiumEstimate, setPremiumEstimate] = useState<PremiumEstimate | null>(null);
   const [premiumBusy, setPremiumBusy] = useState(false);
   const [premiumKpis, setPremiumKpis] = useState<{ quotes: number; total_value: number; won: number; win_rate: number; actual_samples: number; approval_events: number } | null>(null);
@@ -1539,7 +1614,7 @@ export default function Page() {
   // This also upgrades older saved workspaces that were analyzed before automatic
   // thickness/weight prediction was introduced.
   useEffect(() => {
-    if (!analysis || !drawing) return;
+    if (!analysis || !drawing || analysis.ai_raw?.review_saved || analysis.ai_raw?.review_draft_edited) return;
 
     const normalized = enrichPartSummary({
       ...analysis,
@@ -1553,14 +1628,15 @@ export default function Page() {
     const afterWeight = Number(normalized.ai_raw?.weight_kg || normalized.drawing.weight_kg || 0);
     const currentMaterial = rows.find((row) => String(row.category || "").toUpperCase() === "MATERIAL");
     const normalizedMaterial = normalized.rows.find((row) => String(row.category || "").toUpperCase() === "MATERIAL");
-    const materialChanged = Number(currentMaterial?.costingQty || 0) !== Number(normalizedMaterial?.costingQty || 0);
+    const materialChanged = Number(currentMaterial?.costingQty || 0) !== Number(normalizedMaterial?.costingQty || 0) || drawing.material !== normalized.drawing.material || currentMaterial?.item !== normalizedMaterial?.item;
 
     if (beforeThickness === afterThickness && beforeWeight === afterWeight && !materialChanged) return;
 
     setAnalysis(normalized);
     setDrawing(normalized.drawing);
     setRows(normalized.rows);
-    void api.calculateQuote(normalized.rows).then(setSummary).catch(() => undefined);
+    const calculationVersion = ++calculationVersionRef.current;
+    void api.calculateQuote(normalized.rows).then(value=>{if(calculationVersion===calculationVersionRef.current)setSummary(value);}).catch(() => undefined);
   }, [analysis?.file_hash, activeBatchId]);
 
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -1568,7 +1644,10 @@ export default function Page() {
   const [catalog, setCatalog] = useState<RateCatalog | null>(null);
   const [stats, setStats] = useState<DatasetStats | null>(null);
   const [quotes, setQuotes] = useState<QuoteRecord[]>([]);
-  const [deleteQuoteTarget, setDeleteQuoteTarget] = useState<QuoteRecord | null>(null);
+  const [historyStatus, setHistoryStatus] = useState<"loading" | "live" | "deferred" | "error">("loading");
+  const [deleteQuoteTarget, setDeleteQuoteTarget] = useState<QuoteRecord[]>([]);
+  const [historyDeleting, setHistoryDeleting] = useState(false);
+  const historyDeleteLock = useRef(false);
   const [deleteArtifactTarget, setDeleteArtifactTarget] = useState<{ kind: "workspace" | "dfm" | "bom"; id: string; label: string } | null>(null);
   const [pendingRateMasterSave, setPendingRateMasterSave] = useState<{ row: CostRow; rate: number } | null>(null);
   const [revisionSourceQuoteId, setRevisionSourceQuoteId] = useState("");
@@ -1604,17 +1683,19 @@ export default function Page() {
     );
   }, [rows]);
 
+  const costingWeightKg = useMemo(() => rows.filter(row=>row.category.toUpperCase()==="MATERIAL" && (row.unit.toLowerCase()==="kg"||row.stockUnitWeightKg)).reduce((sum,row)=>sum+Number(row.costingQty||0)*(row.stockUnitWeightKg||1),0),[rows]);
+
   const missingCostRateRows = useMemo(
-    () => rows.filter((row) => Number(row.costingQty || 0) > 0 && Number(row.rate || 0) <= 0),
+    () => rows.filter(costInputMissing),
     [rows]
   );
 
   const reviewedEngineeringData = useMemo<AIExtraction | null>(() => {
     if (!analysis?.ai_raw && !drawing) return null;
 
-    const raw = analysis?.ai_raw || {};
+    const raw = normalizeSingleSolidParts(analysis?.ai_raw || {});
     const rawMaterial = raw.material || {};
-    const reviewedMaterial = String(drawing?.material || "").trim();
+    const reviewedMaterial = reviewText(drawing?.material);
     const materialHasStructuredValue = Boolean(
       String(rawMaterial.family || "").trim()
       || String(rawMaterial.grade || "").trim()
@@ -1628,49 +1709,21 @@ export default function Page() {
 
     return {
       ...raw,
-      drawing_no: String(drawing?.drawing_no || raw.drawing_no || ""),
-      revision: String(drawing?.revision || raw.revision || ""),
-      description: String(drawing?.description || raw.description || ""),
-      material: materialHasStructuredValue
+      drawing_no: drawing ? reviewText(drawing.drawing_no) : reviewText(raw.drawing_no),
+      revision: drawing ? reviewText(drawing.revision) : reviewText(raw.revision),
+      description: drawing ? reviewText(drawing.description) : reviewText(raw.description),
+      material: materialHasStructuredValue && (reviewedMaterial && (reviewedMaterial === analysis?.drawing?.material || [rawMaterial.family,rawMaterial.grade,rawMaterial.specification].filter(Boolean).join(" ") === reviewedMaterial))
         ? rawMaterial
         : { family: reviewedMaterial, grade: "", specification: "" },
-      thickness_mm: Number(drawing?.thickness_mm || 0) > 0
-        ? Number(drawing?.thickness_mm)
-        : raw.thickness_mm,
-      weight_kg: Number(drawing?.weight_kg || 0) > 0
-        ? Number(drawing?.weight_kg)
-        : raw.weight_kg,
+      thickness_mm: drawing ? (Number(reviewPositive(drawing.thickness_mm)) || null) : raw.thickness_mm,
+      weight_kg: drawing ? (Number(reviewPositive(drawing.weight_kg)) || null) : raw.weight_kg,
       product_quantity: Math.max(1, Number(drawing?.quantity || raw.product_quantity || 1)),
       manufacturing_processes: manufacturingProcesses
     };
   }, [analysis?.ai_raw, drawing]);
 
-  // Auto-apply the best saved material rate as soon as drawing-derived weight is available.
   useEffect(() => {
-    if (!drawing || !rows.length || !rates.length) return;
-    const materialIndex = rows.findIndex((row) => String(row.category || "").toUpperCase() === "MATERIAL");
-    if (materialIndex < 0) return;
-    const current = rows[materialIndex];
-    if (Number(current.rate || 0) > 0 || Number(current.costingQty || 0) <= 0) return;
-
-    const materialName = String(current.item || drawing.material || analysis?.ai_raw?.material?.family || "").trim();
-    const matched = findAutomaticMaterialRate(rates, materialName);
-    if (!matched) return;
-
-    const nextRows = rows.map((row, index) => index === materialIndex ? {
-      ...row,
-      item: row.item || rateChoiceLabel(matched),
-      rate: Number(matched.price || 0),
-      rateId: matched.id,
-      cost: Number(row.costingQty || 0) * Number(matched.price || 0),
-      rateSource: "Rate Master · Auto matched material"
-    } : row);
-    setRows(nextRows);
-    void api.calculateQuote(nextRows).then(setSummary).catch(() => undefined);
-  }, [analysis?.file_hash, drawing?.material, rates, rows]);
-
-  useEffect(() => {
-    if (step !== 3 || !analysis || !drawing) return;
+    if ((step !== 3 && step !== 4) || !analysis || !drawing) return;
 
     if (costSheetSaveTimerRef.current) {
       globalThis.clearTimeout(costSheetSaveTimerRef.current);
@@ -1732,6 +1785,7 @@ export default function Page() {
   const refreshQuotes = useCallback(async () => {
     try {
       const latest = await api.getQuotes();
+      setHistoryStatus("live");
       const deletedIds = readDeletedQuoteIds();
       setQuotes((current) => {
         const merged = new Map<string, QuoteRecord>();
@@ -1747,7 +1801,12 @@ export default function Page() {
       });
       return latest;
     } catch (error) {
-      console.warn("Quotation History refresh failed", error);
+      if (error instanceof api.ApiRequestError && (error.status === 429 || error.status === 503)) {
+        setHistoryStatus("deferred");
+      } else {
+        setHistoryStatus("error");
+        console.warn("Quotation History refresh failed", error);
+      }
       return null;
     }
   }, [persistQuoteCache, readDeletedQuoteIds]);
@@ -1755,9 +1814,10 @@ export default function Page() {
   const refresh = useCallback(async () => {
     // Load each resource independently. Quotation History has its own fast path
     // so opening History never waits for settings/rates/dataset endpoints.
+    let settingsSource="live";
     const results = await Promise.allSettled([
-      api.getSettings(),
-      api.getRates(),
+      api.getSettings(source=>{settingsSource=source;}),
+      api.getRates(setRateCloudStatus),
       api.getRateCatalog(),
       api.getDatasetStats()
     ]);
@@ -1766,7 +1826,7 @@ export default function Page() {
       const loadedSettings = results[0].value;
       let nextSettings = loadedSettings;
       try {
-        if (!localStorage.getItem(COMMERCIAL_DEFAULTS_MIGRATION_KEY)) {
+        if (settingsSource!=="cached" && !localStorage.getItem(COMMERCIAL_DEFAULTS_MIGRATION_KEY)) {
           nextSettings = {
             ...loadedSettings,
             material_wastage_pct: Number(loadedSettings.material_wastage_pct || 10),
@@ -1782,6 +1842,7 @@ export default function Page() {
       setSettings(nextSettings);
     }
     if (results[1].status === "fulfilled") setRates(results[1].value);
+    else setRateCloudStatus("unavailable");
     if (results[2].status === "fulfilled") setCatalog(results[2].value);
     if (results[3].status === "fulfilled") setStats(results[3].value);
     void refreshQuotes();
@@ -1798,8 +1859,9 @@ export default function Page() {
   }, [readDeletedQuoteIds]);
 
   useEffect(() => {
+    void localHistoryRecords().then(records=>setQuotes(current=>{const deleted=readDeletedQuoteIds();const map=new Map(current.map(q=>[q.id,q]));records.forEach(q=>{if(!deleted.has(q.id))map.set(q.id,q);});return Array.from(map.values());})).catch(()=>undefined);
     void refresh();
-  }, [refresh]);
+  }, [refresh,readDeletedQuoteIds]);
 
   useEffect(() => {
     persistQuoteCache(quotes);
@@ -1873,6 +1935,8 @@ export default function Page() {
       setView(saved.view || "workflow");
       setStep(Math.min(4, Math.max(1, Number(saved.step || 1))));
     }
+
+    setQuotationCategory(validQuotationCategory(saved.quotationCategory));
 
     // localStorage backup intentionally strips File/Blob objects.  Never let
     // those null placeholders crash Ongoing restore; IndexedDB still restores
@@ -1960,11 +2024,13 @@ export default function Page() {
   useEffect(() => {
     let cancelled = false;
 
+    try {processEndedRef.current=localStorage.getItem(ENDED_WORKSPACE_KEY)==="1";}catch{}
     void loadWorkflowDraft()
-      .then(async (saved) => saved || await loadLatestWorkspaceDataset())
+      .then(async (saved) => saved || (processEndedRef.current ? null : await loadLatestWorkspaceDataset()))
       .then((saved) => {
-        if (cancelled || !saved) return;
+        if (cancelled || !saved || saved.archived) return;
 
+        processEndedRef.current=false;
         applyPersistedWorkflow(saved, true);
 
         if (saved.drawing || saved.analysis || saved.files?.length) {
@@ -1989,32 +2055,27 @@ export default function Page() {
 
   // Auto-save the complete in-progress workflow, including the uploaded File objects.
   useEffect(() => {
-    if (!draftHydrated || busy || restoringOngoingRef.current) return;
-
-    const timer = window.setTimeout(() => {
-      // Always persist the quotation-lifetime File/source refs, not a transient
-      // render where React state may momentarily be empty during navigation.
-      const snapshot = captureCurrentWorkflowSnapshot();
-      snapshot.view = view;
-      snapshot.step = Math.min(4, Math.max(1, Number(step || 1)));
-      snapshot.savedAt = new Date().toISOString();
-
-      // Local IndexedDB and backend file storage are independent persistence
-      // layers. A browser quota/private-mode failure must not skip the remote copy.
-      saveWorkspaceToDatabase(snapshot);
-      void Promise.allSettled([
-        saveWorkflowDraft(snapshot),
-        saveWorkspaceDataset(snapshot)
-      ]).then(() => {
-        void refreshWorkspaceDatasets();
-      });
-    }, 1200);
-
-    return () => window.clearTimeout(timer);
+    if (!draftHydrated || busy || processEndedRef.current || endingProcessRef.current) return;
+    const snapshot = captureCurrentWorkflowSnapshot();
+    if(!snapshot.drawing&&!snapshot.analysis&&!snapshot.file&&!snapshot.files.length&&!snapshot.sourceFiles?.length&&!snapshot.modelFile)return;
+    try{localStorage.removeItem(ENDED_WORKSPACE_KEY);}catch{}
+    snapshot.view = view;
+    snapshot.step = Math.min(4, Math.max(1, Number(step || 1)));
+    // Local durable writes start immediately on every committed edit; cloud writes remain coalesced.
+    saveWorkspaceToDatabase(snapshot);
+    void persistLocalWorkspace(snapshot).then(() => {
+      setLocalDraftStates(current=>({...current,[snapshot.datasetId]:true}));
+      void refreshWorkspaceDatasets();
+    }).catch(error => {
+      console.warn("Local workspace save failed", error);
+      setLocalDraftStates(current=>({...current,[snapshot.datasetId]:false}));
+      setMsg("Local autosave failed. Keep this tab open and retry saving before leaving.");
+    });
   }, [
     draftHydrated,
     view,
     step,
+    quotationCategory,
     file,
     files,
     batchItems,
@@ -2086,15 +2147,12 @@ export default function Page() {
       const targetView = state.view || "dashboard";
       const targetStep = Math.min(4, Math.max(1, Number(state.step || 1)));
 
-      if (targetView === "workflow" && state.datasetId) {
+      if (targetView === "workflow" && state.datasetId && state.datasetId !== workspaceDatasetId) {
         void loadWorkspaceDataset(state.datasetId)
           .then((saved) => {
-            if (saved) applyPersistedWorkflow(saved, false);
-          })
-          .finally(() => {
-            setView(targetView);
-            setStep(targetStep);
-          });
+            if (!saved || saved.archived || processEndedRef.current) {setView("quotes");return;}
+            applyPersistedWorkflow(saved, false);setView(targetView);setStep(targetStep);
+          }).catch(()=>setMsg("Could not restore the previous workspace."));
       } else {
         setView(targetView);
         setStep(targetStep);
@@ -2103,13 +2161,15 @@ export default function Page() {
 
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, [draftHydrated]);
+  }, [draftHydrated, workspaceDatasetId]);
 
   const resetOngoingQuotationState = (
     message = "Upload a drawing to begin."
   ) => {
+    calculationVersionRef.current += 1;
     setView("workflow");
     setStep(1);
+    setQuotationCategory("");
     setFile(null);
     setFiles([]);
     setBatchItems([]);
@@ -2146,6 +2206,7 @@ export default function Page() {
     setWorkspaceDatasetId(createWorkspaceDatasetId());
     setWorkspaceDatasetName("Untitled Quotation Dataset");
     setRevisionSourceQuoteId("");
+    setCustomer("");
     setMsg(message);
   };
 
@@ -2156,10 +2217,11 @@ export default function Page() {
     const effectiveFiles = files.length
       ? files
       : effectiveSources.filter((selected) => !isVisualCadFormat(selected));
+    const synchronizedAnalysis=analysis&&drawing?{...analysis,drawing,rows,summary:liveCostSummary}:analysis;
     const activeBatch = batchItemsRef.current.length
       ? batchItemsRef.current.map((item) =>
           item.id === activeBatchId && analysis && drawing
-            ? { ...item, file: effectiveFile || item.file, analysis, drawing, rows, summary }
+            ? { ...item, file: effectiveFile || item.file, analysis: synchronizedAnalysis || analysis, drawing, rows, summary: liveCostSummary, finalPriceOverride, commercialAmountOverrides }
             : item
         )
       : batchItems;
@@ -2167,15 +2229,16 @@ export default function Page() {
     return {
       view: "workflow",
       step: Math.min(4, Math.max(1, Number(step || 1))),
+      quotationCategory,
       file: effectiveFile,
       files: effectiveFiles,
       batchItems: activeBatch,
       activeBatchId,
       quoteMode,
-      analysis,
+      analysis: synchronizedAnalysis,
       drawing,
       rows,
-      summary,
+      summary: liveCostSummary,
       finalPriceOverride,
       commercialAmountOverrides,
       customer,
@@ -2251,6 +2314,7 @@ export default function Page() {
     return {
       view: "workflow",
       step: Math.min(4, Math.max(1, Number(payload.step || 1))),
+      quotationCategory: validQuotationCategory(payload.quotationCategory),
       file: primaryFile,
       files: sourceFiles.filter((item) => !isVisualCadFormat(item)),
       batchItems,
@@ -2269,6 +2333,7 @@ export default function Page() {
       previewSourceKey: String(payload.previewSourceKey || payload.activeSourceKey || primaryKey || fileKey(primaryFile)),
       remoteFiles: refs,
       remoteQuoteIds: Array.isArray(payload.quoteIds) ? payload.quoteIds.map(String) : [],
+      archived: payload.archived === true,
       datasetId: session.id,
       datasetName: String(session.name || payload.datasetName || "Quotation Dataset"),
       batchFailures: [],
@@ -2339,163 +2404,78 @@ export default function Page() {
   };
 
   const deleteOngoingQuotation = async (
-    message = "Process ended. Current work moved to Draft / Incomplete.",
+    message = "Process ended. Quotation moved to History.",
     saveAsDraft = true
   ) => {
+    if (busy || endingProcessRef.current) return;
+    if (!drawing && !analysis && !file && !files.length && !sourceFiles.length && !batchItemsRef.current.length) {
+      setMsg("No active quotation to end."); return;
+    }
+    endingProcessRef.current = true;
+    setBusy(true);
     const oldDatasetId = workspaceDatasetId;
+    const previousDraftIds=activeRemoteQuoteIdsRef.current.filter(id=>!id.startsWith("LOCAL-"));
+    const previousLocalIds=activeRemoteQuoteIdsRef.current.filter(id=>id.startsWith("LOCAL-"));
     const draftItems = saveAsDraft ? currentBatchPayload() : [];
-    const draftCustomer = customer;
-    const draftSnapshot = saveAsDraft && draftItems.length > 0
-      ? captureCurrentWorkflowSnapshot()
-      : null;
-
-    // End Process must put the quotation in History BEFORE the active workflow is
-    // cleared. This local-first record is immediate and does not depend on FastAPI.
+    const snapshot = {...captureCurrentWorkflowSnapshot(), archived: true};
+    const status = "Draft / Ended";
     const now = new Date().toISOString();
-    const localDrafts: QuoteRecord[] = draftItems.map((item, index) => ({
-      id: `LOCAL-END-${Date.now()}${draftItems.length > 1 ? `-${index + 1}` : ""}`,
-      created_at: now,
-      updated_at: now,
-      name: item.drawing.description || item.drawing.drawing_no || `Draft ${index + 1}`,
-      customer: draftCustomer,
-      drawing_no: item.drawing.drawing_no || "",
-      revision: item.drawing.revision || "",
-      description: item.drawing.description || "",
-      selling_price: Number(item.summary.selling_price || 0),
-      status: "Draft / Incomplete",
-      drawing: item.drawing,
-      rows: item.rows,
-      summary: item.summary
+    const id = `LOCAL-END-${crypto.randomUUID()}`;
+    // One history record for a merged quotation; separate quotations retain their own records.
+    const merged = draftItems.length > 1 && quoteMode === "merge";
+    const localDrafts: QuoteRecord[] = (merged ? draftItems.slice(0,1) : draftItems).map((item,index)=>({
+      id: `${id}-${index+1}`, created_at: now, updated_at: now,
+      name: merged ? `Merged ${draftItems.length} drawings` : item.drawing.drawing_no || item.drawing.description || `Draft ${index+1}`,
+      customer, drawing_no: merged ? `${draftItems.length} DRAWINGS` : item.drawing.drawing_no || "",
+      revision: merged ? "MULTI" : item.drawing.revision || "", description: item.drawing.description || "",
+      selling_price: merged ? draftItems.reduce((sum,x)=>sum+Number(x.summary.selling_price||0),0) : Number(item.summary.selling_price||0),
+      status, drawing: item.drawing, rows: item.rows, summary: item.summary
     }));
-    const localIds = localDrafts.map((quote) => quote.id);
-
-    if (localDrafts.length > 0) {
-      setQuotes((current) => {
-        const next = [...localDrafts, ...current].sort((a, b) =>
-          new Date(b.updated_at || b.created_at || 0).getTime()
-          - new Date(a.updated_at || a.created_at || 0).getTime()
-        );
-        persistQuoteCache(next);
-        return next;
-      });
-
-      if (draftSnapshot) {
-        await Promise.allSettled(
-          localIds.map((quoteId) => saveHistoryDraftSnapshot(quoteId, draftSnapshot))
-        );
-        // Preserve the exact File-backed drawing source independently of the active
-        // workspace that will be cleared below.
-        await saveWorkspaceDataset(draftSnapshot).catch(() => undefined);
-        if (localIds.length) {
-          try { localStorage.setItem(LAST_DRAFT_QUOTE_KEY, localIds[localIds.length - 1]); } catch {}
-        }
-        saveWorkspaceToDatabase(draftSnapshot, localIds);
-      }
+    if (saveAsDraft && !localDrafts.length) localDrafts.push({id,created_at:now,updated_at:now,name:file?.name||"Unanalyzed drawing",customer,drawing_no:"",revision:"",description:"",selling_price:0,status});
+    const localIds = localDrafts.map(q=>q.id);
+    snapshot.remoteQuoteIds=localIds;
+    try {
+      // Commit history snapshots and remove the active draft in the same transaction.
+      await persistLocalWorkspace(snapshot, localDrafts);
+      const cached = [...localDrafts,...quotes.filter(q=>!localIds.includes(q.id)&&!previousLocalIds.includes(q.id))];
+      persistQuoteCache(cached);
+      setQuotes(cached);
+      for(const oldId of previousLocalIds) await writeLocalHistoryRecord(oldId,undefined,true).catch(()=>undefined);
+    } catch (error) {
+      setMsg(`Could not safely archive the quotation. Current work retained: ${error instanceof Error ? error.message : "storage unavailable"}`);
+      endingProcessRef.current=false;setBusy(false);return;
     }
-
-    // Once a process is ended, the diamond must not resurrect that quotation
-    // from the active workspace that is being cleared.
-    processEndedRef.current = true;
-    artifactLifecycleRef.current += 1;
-
-    const activeHashes = new Set<string>();
-    for (const item of batchItemsRef.current) {
-      const hash = item.analysis?.file_hash;
-      if (hash) activeHashes.add(hash);
-    }
-    if (analysis?.file_hash) activeHashes.add(analysis.file_hash);
-    if (selectedDfm?.file_hash) activeHashes.add(selectedDfm.file_hash);
-    if (selectedBom?.file_hash) activeHashes.add(selectedBom.file_hash);
-
-    // History is already populated locally at this point, so clearing the active
-    // workflow can never make the quotation disappear from History.
+    processEndedRef.current=true;
+    artifactLifecycleRef.current+=1;
+    try {localStorage.setItem(ENDED_WORKSPACE_KEY,"1");localStorage.removeItem(LAST_DRAFT_QUOTE_KEY);localStorage.removeItem(SUSPENDED_ONGOING_BACKUP_KEY);}catch{}
     resetOngoingQuotationState(message);
-
-    setSelectedDfmId("");
-    setSelectedBomId("");
-    setDfmJobs({});
-    setBomJobs({});
-
-    if (draftItems.length > 0) {
-      void (async () => {
-        try {
-          let serverDrafts: QuoteRecord[] = [];
-          if (draftItems.length === 1) {
-            const item = draftItems[0];
-            serverDrafts = [await api.saveQuote({
-              customer: draftCustomer,
-              drawing: item.drawing,
-              rows: item.rows,
-              summary: item.summary,
-              status: "Draft / Incomplete"
-            })];
-          } else {
-            const saved = await api.saveBatchQuote(
-              draftCustomer,
-              quoteMode,
-              draftItems,
-              "Draft / Incomplete"
-            );
-            serverDrafts = saved.records;
-          }
-
-          const serverIds = serverDrafts.map((quote) => quote.id).filter(Boolean);
-          if (draftSnapshot) {
-            await Promise.allSettled(
-              serverIds.map((quoteId) => saveHistoryDraftSnapshot(quoteId, draftSnapshot))
-            );
-            saveWorkspaceToDatabase({ ...draftSnapshot, remoteQuoteIds: serverIds }, serverIds);
-            if (serverIds.length) {
-              try { localStorage.setItem(LAST_DRAFT_QUOTE_KEY, serverIds[serverIds.length - 1]); } catch {}
-            }
-          }
-
-          setQuotes((current) => {
-            const incomingIds = new Set(serverIds);
-            const next = [
-              ...serverDrafts,
-              ...current.filter((quote) => !localIds.includes(quote.id) && !incomingIds.has(quote.id))
-            ].sort((a, b) =>
-              new Date(b.updated_at || b.created_at || 0).getTime()
-              - new Date(a.updated_at || a.created_at || 0).getTime()
-            );
-            persistQuoteCache(next);
-            return next;
-          });
-          setMsg("Process ended. Current quotation saved in History as Draft / Incomplete.");
-        } catch (error) {
-          // The local History Draft is already safe and visible. Backend sync may
-          // retry later without affecting the user's saved quotation.
-          console.warn("End Process backend History sync deferred", error);
-          setMsg("Process ended. Quotation saved locally in History; backend sync is pending.");
-        }
-      })();
+    if(saveAsDraft)setView("quotes");
+    setSelectedDfmId("");setSelectedBomId("");setDfmJobs({});setBomJobs({});
+    await remoteWorkspaceSaveQueueRef.current?.cancel(oldDatasetId);
+    // Keep the archived source and all engineering evidence for explicit History reopen.
+    if(!saveAsDraft){
+      void api.deleteWorkspaceSession(oldDatasetId).catch(()=>undefined);
+      void deleteWorkspaceDataset(oldDatasetId).catch(()=>undefined);
+      endingProcessRef.current=false;setBusy(false);void refreshWorkspaceDatasets();return;
     }
-
-    setDfmReports((current) => {
-      const next = activeHashes.size
-        ? current.filter((item) => !activeHashes.has(item.file_hash))
-        : current;
-      try { localStorage.setItem(DFM_HISTORY_KEY, JSON.stringify(next)); } catch {}
-      return next;
-    });
-    setBomReports((current) => {
-      const next = activeHashes.size
-        ? current.filter((item) => !activeHashes.has(item.file_hash))
-        : current;
-      try { localStorage.setItem(BOM_HISTORY_KEY, JSON.stringify(next)); } catch {}
-      return next;
-    });
-
-    const cleanupTasks: Promise<unknown>[] = [clearWorkflowDraft()];
-    // A saved Draft owns this workspace session and its uploaded source files.
-    // Only remove the remote session when the user explicitly discarded the files.
-    if (!saveAsDraft || !draftSnapshot) {
-      cleanupTasks.push(api.deleteWorkspaceSession(oldDatasetId));
+    saveWorkspaceToDatabase(snapshot,localIds);
+    try {
+      if (draftItems.length) {
+        const replacementIds=previousDraftIds.length===(merged?1:draftItems.length)?previousDraftIds:[];
+        const serverDrafts = draftItems.length===1 ? [await api.saveQuote({customer,drawing:draftItems[0].drawing,rows:draftItems[0].rows,summary:draftItems[0].summary,status,draft_id:replacementIds[0]||undefined})] : (await api.saveBatchQuote(customer,quoteMode,draftItems,status,replacementIds)).records;
+        const serverIds=serverDrafts.map(q=>q.id);
+        await Promise.all(serverIds.map(qid=>saveHistoryDraftSnapshot(qid,{...snapshot,remoteQuoteIds:serverIds})));
+        saveWorkspaceToDatabase({...snapshot,remoteQuoteIds:serverIds},serverIds);
+        setQuotes(current=>{const next=[...serverDrafts,...current.filter(q=>!localIds.includes(q.id)&&!serverIds.includes(q.id))];persistQuoteCache(next);return next;});
+        await Promise.allSettled(localIds.map(id=>writeLocalHistoryRecord(id,undefined,true)));
+        setMsg(message);
+      } else setMsg("Process ended. Uploaded sources retained in local History.");
+    } catch (error) {
+      console.warn("End Process cloud save failed",error);
+      setMsg("Process ended. Saved on this device in History; cloud save could not be confirmed.");
+    } finally {
+      setView("quotes");endingProcessRef.current=false;setBusy(false);void refreshWorkspaceDatasets();
     }
-    void Promise.allSettled(cleanupTasks).finally(() => {
-      void refreshWorkspaceDatasets();
-    });
   };
 
   const forceFreshUploadPage = (message: string) => {
@@ -2521,6 +2501,7 @@ export default function Page() {
   };
 
   const newQuote = async () => {
+    if (busy) {setMsg("Wait for the active drawing analysis to finish before starting another quotation.");return;}
     const hasWork = Boolean(
       drawing
       || analysis
@@ -2665,14 +2646,17 @@ export default function Page() {
   };
 
   const resumeWorkingQuotation = async () => {
+    if (busy) return;
+    if (processEndedRef.current) {setView("quotes");setMsg("Process ended. Open a quotation explicitly from History.");return;}
     try {
       const latest = await api.getQuotes().catch(() => null);
       const mergedQuotes = new Map<string, QuoteRecord>();
       quotes.forEach((quote) => mergedQuotes.set(quote.id, quote));
       (latest || []).forEach((quote) => mergedQuotes.set(quote.id, quote));
       const availableQuotes = Array.from(mergedQuotes.values());
+      const deleted = readDeletedQuoteIds();
       const draftQuotes = availableQuotes
-        .filter((quote) => String(quote.status || "").toLowerCase().includes("draft"))
+        .filter((quote) => !deleted.has(quote.id) && String(quote.status || "").toLowerCase().includes("draft") && !String(quote.status || "").toLowerCase().includes("ended"))
         .sort((a, b) =>
           new Date(b.updated_at || b.created_at || 0).getTime()
           - new Date(a.updated_at || a.created_at || 0).getTime()
@@ -2791,6 +2775,8 @@ export default function Page() {
         setDrawing(nextWorkspace.drawing);
         setRows(nextWorkspace.rows);
         setSummary(nextWorkspace.summary);
+        setFinalPriceOverride(nextWorkspace.finalPriceOverride ?? null);
+        setCommercialAmountOverrides(nextWorkspace.commercialAmountOverrides || {material_wastage:null,overhead:null,markup:null});
       } else {
         setActiveBatchId("");
         setFile(remainingDrawings[0] || null);
@@ -2833,7 +2819,7 @@ export default function Page() {
             analysis,
             drawing,
             rows,
-            summary
+            summary: liveCostSummary, finalPriceOverride, commercialAmountOverrides
           }
         : item
     );
@@ -2848,6 +2834,7 @@ export default function Page() {
 
     if (!target) return;
 
+    calculationVersionRef.current += 1;
     setActiveBatchId(target.id);
     setActiveSourceKey(fileKey(target.file));
     setPreviewSourceKey(fileKey(target.file));
@@ -2856,7 +2843,8 @@ export default function Page() {
     setDrawing(target.drawing);
     setRows(target.rows);
     setSummary(target.summary);
-    setFinalPriceOverride(null);
+    setFinalPriceOverride(target.finalPriceOverride ?? null);
+    setCommercialAmountOverrides(target.commercialAmountOverrides || {material_wastage:null,overhead:null,markup:null});
     setMsg(`Showing drawing ${target.drawing.drawing_no || target.file.name}.`);
   };
 
@@ -2877,7 +2865,7 @@ export default function Page() {
                 analysis,
                 drawing,
                 rows,
-                summary
+                summary: liveCostSummary
               }
             : item;
 
@@ -2890,7 +2878,7 @@ export default function Page() {
     }
 
     if (drawing) {
-      return [{ drawing, rows, summary }];
+      return [{ drawing, rows, summary: liveCostSummary }];
     }
 
     return [];
@@ -2908,6 +2896,7 @@ export default function Page() {
   const acceptParallelArtifacts = (workspace: BatchWorkspace) => {
     const key = workspace.analysis.file_hash || workspace.id;
     const lifecycle = artifactLifecycleRef.current;
+    const version = categoryArtifactVersionRef.current[key] || 0;
     const embeddedDfm = workspace.analysis.dfm;
     const embeddedBom = workspace.analysis.bom;
 
@@ -2935,7 +2924,7 @@ export default function Page() {
         rows: workspace.rows,
         aiRaw: workspace.analysis.ai_raw || {}
       }).then((report) => {
-        if (artifactLifecycleRef.current !== lifecycle) return;
+        if (artifactLifecycleRef.current !== lifecycle || (categoryArtifactVersionRef.current[key] || 0) !== version) return;
         setDfmReports((current) => [
           ...current.filter((item) => item.file_hash !== report.file_hash),
           report
@@ -2943,7 +2932,7 @@ export default function Page() {
         setSelectedDfmId(report.id);
         setDfmJobs((current) => ({ ...current, [key]: "ready" }));
       }).catch(() => {
-        if (artifactLifecycleRef.current !== lifecycle) return;
+        if (artifactLifecycleRef.current !== lifecycle || (categoryArtifactVersionRef.current[key] || 0) !== version) return;
         setDfmJobs((current) => ({ ...current, [key]: "failed" }));
       });
     }
@@ -2964,7 +2953,7 @@ export default function Page() {
         rows: workspace.rows,
         aiRaw: workspace.analysis.ai_raw || {}
       }).then((report) => {
-        if (artifactLifecycleRef.current !== lifecycle) return;
+        if (artifactLifecycleRef.current !== lifecycle || (categoryArtifactVersionRef.current[key] || 0) !== version) return;
         setBomReports((current) => [
           ...current.filter((item) => item.file_hash !== report.file_hash),
           report
@@ -2972,7 +2961,7 @@ export default function Page() {
         setSelectedBomId(report.id);
         setBomJobs((current) => ({ ...current, [key]: "ready" }));
       }).catch(() => {
-        if (artifactLifecycleRef.current !== lifecycle) return;
+        if (artifactLifecycleRef.current !== lifecycle || (categoryArtifactVersionRef.current[key] || 0) !== version) return;
         setBomJobs((current) => ({ ...current, [key]: "failed" }));
       });
     }
@@ -3049,23 +3038,24 @@ export default function Page() {
     };
   };
 
-  const analyzeSourceResilient = async (selected: File): Promise<AnalysisResponse> => {
+  const analyzeSourceResilient = async (selected: File, forceAI = false): Promise<AnalysisResponse> => {
     let primaryReason = "Primary analysis did not return a usable result.";
     try {
       if (isModelSource(selected)) {
-        const cadSummary = await inspectCadFile(selected);
         const extension = selected.name.split(".").pop()?.toLowerCase() || "";
         if (["step", "stp", "iges", "igs"].includes(extension)) {
+          const cadSummary = await inspectCadFile(selected).catch(() => null);
           try {
             return await api.analyzeCadFile(selected, cadSummary);
           } catch {
             // Preserve the already-working browser geometry route as a fallback.
+            if (!cadSummary || cadSummary.parser_status !== "parsed") throw new Error("STEP geometry could not be parsed by either CAD engine.");
             return await api.analyzeCad(cadSummary);
           }
         }
-        return await api.analyzeCad(cadSummary);
+        return await api.analyzeCad(await inspectCadFile(selected));
       }
-      return await api.analyzeDrawing(selected, false);
+      return await api.analyzeDrawing(selected, forceAI);
     } catch (error) {
       primaryReason = error instanceof Error ? error.message : primaryReason;
     }
@@ -3089,6 +3079,43 @@ export default function Page() {
     }
   };
 
+  const validateCategoryResult = (result: AnalysisResponse): AnalysisResponse => {
+    const detected = categoryOf(result.ai_raw);
+    const mismatch = categoryMismatch(quotationCategory, detected);
+    if (mismatch) throw new Error(mismatch);
+    if (quotationCategory && !validQuotationCategory(detected)) {
+      return {...result, ai_raw: {...result.ai_raw, manufacturing_category: "Review Required"}};
+    }
+    return result;
+  };
+
+  // Build material defaults for every newly analyzed drawing, including drawings
+  // that the operator never opens individually in a multi-drawing quotation.
+  const initializeQuotationMaterial = (result: AnalysisResponse): AnalysisResponse => {
+    let raw=normalizeSingleSolidParts(result.ai_raw||{});
+    if(!raw.review_saved&&!raw.review_draft_edited&&raw.material_source!=="filename_review_required")result={...result,drawing:{...result.drawing,material:resolvedDrawingMaterial(raw.material,result.drawing.material)}};
+    const category=categoryOf(raw), scope=raw.quotation_scope||scopes[0];
+    if(!raw.review_saved&&!raw.review_draft_edited){
+      raw=refreshCategoryPredictions(cleanExtractedFeatures(raw),result.drawing);
+      const thickness=simpleReviewThickness(raw,result.drawing,category);
+      const weight=reviewWeights(raw,{...result.drawing,thickness_mm:thickness},category);
+      raw={...raw,weight_kg:weight.effective||null,weight_source:weight.source==="Drawing stated"?"drawing_stated":weight.source==="Predicted / CAD"?(raw.weight_source==="cad_solid_volume"?"cad_solid_volume":"geometry_prediction"):weight.candidate?"detected_unverified":raw.weight_source};
+      result={...result,ai_raw:raw,drawing:{...result.drawing,thickness_mm:thickness,weight_kg:weight.effective}};
+    }
+    let nextRows=repairMissingMaterialQuantity(result.rows||[],raw,result.drawing,category,scope);
+    if(!raw.review_saved&&!raw.review_draft_edited&&category!=="Review Required"&&category!=="Standard Components"&&scope===scopes[0]&&(!nextRows.some(row=>row.category==="MATERIAL"&&row.costingQty>0)||Object.values(raw.stock_role_measurements||{}).some(role=>role.formula==="inverse_geometry"))) {
+      nextRows=reviewedMaterialRows(nextRows,raw,result.drawing,category,scope,rates,stockDensity(result.drawing.material));
+    }
+    if(!raw.review_saved&&!raw.review_draft_edited) {
+      if(category==="Standard Components"&&scope===scopes[0])nextRows=nextRows.filter(row=>row.id.startsWith("bom-purchase-"));
+      nextRows=reviewFeatureRows(nextRows,{...raw,manufacturing_category:category},result.drawing,scope,rates);
+    }
+    nextRows=fillMissingStandardRates(fillMissingMaterialRates(nextRows,rates,result.drawing.material),rates,result.drawing,category);
+    if(!raw.review_saved&&!raw.review_draft_edited)nextRows=applyStockPricing(nextRows,raw,result.drawing,category,scope,rates);
+    const calculated=calculateSummaryLocal(nextRows,{material_wastage_pct:result.summary?.material_wastage_pct??settings?.material_wastage_pct??emptySummary.material_wastage_pct,overhead_pct:result.summary?.overhead_pct??settings?.overhead_pct??emptySummary.overhead_pct,markup_pct:result.summary?.markup_pct??settings?.markup_pct??emptySummary.markup_pct,selling_price_override:null});
+    return {...result,rows:nextRows,summary:calculated};
+  };
+
   const analyzeOneWithRetry = async (
     selected: File,
     originalIndex: number,
@@ -3102,7 +3129,7 @@ export default function Page() {
 
       try {
         const analyzedResult = await analyzeSourceResilient(selected);
-        const result = enrichPartSummary(analyzedResult);
+        const result = initializeQuotationMaterial(validateCategoryResult(enrichPartSummary(analyzedResult)));
 
         const itemSummary = result.summary || emptySummary;
 
@@ -3276,8 +3303,8 @@ export default function Page() {
     const inferredId = inferredIdRaw > 0
       ? inferredIdRaw
       : (inferredOd > predictedThicknessMm * 2 ? inferredOd - predictedThicknessMm * 2 : 0);
-    const materialName = materialRow?.item || drawing?.material || "";
-    const materialRowRate = Number(materialRow?.rate ?? 0);
+    const materialName = materialRow?.stockUnitWeightKg ? (drawing?.material || "") : materialRow?.item || drawing?.material || "";
+    const materialRowRate = Number(materialRow?.rate ?? 0)/(materialRow?.stockUnitWeightKg || 1);
     const savedRate = materialRowRate > 0
       ? materialRowRate
       : Number(rates.find((rate) =>
@@ -3366,6 +3393,11 @@ export default function Page() {
         rateSource: "Material Calculator",
         criticalScore: 100
       }),
+      id: existing?.stockUnitWeightKg ? `material-calculator-${Date.now()}` : existing?.id || `material-calculator-${Date.now()}`,
+      stockUnitWeightKg: null, stockCapacity: null, stockOrderQty: null,
+      manualQuantity: true,
+      rateId: existing?.stockUnitWeightKg ? null : existing?.rateId,
+      item: existing?.stockUnitWeightKg ? (drawing?.material || "Material") : existing?.item || drawing?.material || "Material",
       category: "MATERIAL",
       drawingQty: basis,
       costingQty: Number(totalWeightKg.toFixed(4)),
@@ -3412,7 +3444,21 @@ export default function Page() {
     setMsg(`Material calculated: ${totalWeightKg.toFixed(3)} kg × ${money(materialCalculator.pricePerKg)}/kg = ${money(totalWeightKg * materialCalculator.pricePerKg)}. Rate Master synced automatically.`);
   };
 
+  const categoryReviewBlocked = () => Boolean(
+    batchFailures.length > 0 ||
+    allSourceFiles.some(source => !batchItemsRef.current.some(item=>fileKey(item.file)===fileKey(source))) ||
+    batchItemsRef.current.some(item => categoryOf(item.analysis.ai_raw) === "Review Required" || categoryNeedsConfirmation(quotationCategory, categoryOf(item.analysis.ai_raw))) ||
+    (analysis && (categoryOf(analysis.ai_raw) === "Review Required" || categoryNeedsConfirmation(quotationCategory, categoryOf(analysis.ai_raw))))
+  );
+
   const goWorkflowStep = (targetStep: number) => {
+    if (busy && targetStep !== step) {setMsg("Wait for the active drawing analysis to finish before changing steps.");return;}
+    if (targetStep > 1 && step === 1 && !drawing) {setMsg("Analyze your drawing first.");return;}
+    if (targetStep === 4 && categoryReviewBlocked()) {setMsg("Resolve failed or unconfirmed drawing categories before preparing the quotation.");return;}
+    if (step === 2 && targetStep >= 3) {
+      void saveReview();
+      return;
+    }
     if (targetStep === 4 && batchFailures.length > 0) {
       setMsg(
         `${batchFailures.length} drawing(s) still failed analysis. Retry them before preparing quotation.`
@@ -3421,6 +3467,7 @@ export default function Page() {
     }
 
     if (targetStep === 4) {
+      if (missingCostRateRows.length) {setMsg("Complete missing cost quantities and rates first.");return;}
       const materialRows = rows.filter((row) => String(row.category || "").toUpperCase() === "MATERIAL");
       const incompleteMaterial = materialRows.find((row) =>
         Number(row.costingQty || 0) <= 0
@@ -3428,7 +3475,7 @@ export default function Page() {
         || !String(row.unit || "").trim()
       );
 
-      if (!materialRows.length || incompleteMaterial) {
+      if ((analysis?.ai_raw?.quotation_scope || scopes[0]) === scopes[0] && categoryOf(analysis?.ai_raw) !== "Standard Components" && (!materialRows.length || incompleteMaterial)) {
         setMsg("Complete material size, quantity, calculated kg and price before preparing the quotation.");
         openMaterialCalculator(incompleteMaterial);
         return;
@@ -3487,9 +3534,9 @@ export default function Page() {
       0
     );
 
-    const materialWastagePct = Math.max(0, Number(values?.material_wastage_pct ?? settings?.material_wastage_pct ?? (summary.material_wastage_pct > 0 ? summary.material_wastage_pct : 10)));
-    const overheadPct = Math.max(0, Number(values?.overhead_pct ?? settings?.overhead_pct ?? (summary.overhead_pct > 0 ? summary.overhead_pct : 20)));
-    const markupPct = Math.max(0, Number(values?.markup_pct ?? settings?.markup_pct ?? (summary.markup_pct > 0 ? summary.markup_pct : 30)));
+    const materialWastagePct = Math.max(0, Number(values?.material_wastage_pct ?? summary.material_wastage_pct ?? settings?.material_wastage_pct ?? 10));
+    const overheadPct = Math.max(0, Number(values?.overhead_pct ?? summary.overhead_pct ?? settings?.overhead_pct ?? 20));
+    const markupPct = Math.max(0, Number(values?.markup_pct ?? summary.markup_pct ?? settings?.markup_pct ?? 30));
 
     const materialWastage = values?.material_wastage_override != null
       ? Math.max(0, Number(values.material_wastage_override))
@@ -3524,9 +3571,9 @@ export default function Page() {
   }, [settings, summary.material_wastage_pct, summary.overhead_pct, summary.markup_pct, summary.material_wastage_critical, summary.overhead_critical, summary.markup_critical]);
 
   const liveCostSummary = useMemo(() => calculateSummaryLocal(rows, {
-    material_wastage_pct: summary.material_wastage_pct > 0 ? summary.material_wastage_pct : undefined,
-    overhead_pct: summary.overhead_pct > 0 ? summary.overhead_pct : undefined,
-    markup_pct: summary.markup_pct > 0 ? summary.markup_pct : undefined,
+    material_wastage_pct: summary.material_wastage_pct,
+    overhead_pct: summary.overhead_pct,
+    markup_pct: summary.markup_pct,
     material_wastage_override: commercialAmountOverrides.material_wastage,
     overhead_override: commercialAmountOverrides.overhead,
     markup_override: commercialAmountOverrides.markup,
@@ -3543,6 +3590,31 @@ export default function Page() {
     finalPriceOverride
   ]);
 
+  // Automatic capture is independent of quotation pricing and curated approval.
+  const candidateQueue = useRef<WorkspaceSyncQueue | null>(null);
+  const candidateFingerprints = useRef(new Map<string,string>());
+  const [candidateStates,setCandidateStates] = useState<Record<string,SyncState>>({});
+  const [candidateErrors,setCandidateErrors] = useState<Record<string,string>>({});
+  if (!candidateQueue.current) candidateQueue.current = new WorkspaceSyncQueue((id,state,message)=>{setCandidateStates(current=>({...current,[id]:state}));setCandidateErrors(current=>({...current,[id]:message||""}));},1500,60000);
+  useEffect(()=>()=>candidateQueue.current?.dispose(),[]);
+  useEffect(()=>{
+    if (settings?.auto_dataset_capture === false) {
+      for (const key of candidateFingerprints.current.keys()) void candidateQueue.current?.cancel(key);
+      candidateFingerprints.current.clear();
+      return;
+    }
+    const candidates = batchItems.filter(item=>item.id!==activeBatchId);
+    const current = file && analysis && drawing ? [{file,analysis,drawing}] : [];
+    for (const item of [...candidates,...current]) {
+      if (!item.file || !/^[a-f0-9]{64}$/i.test(item.analysis.file_hash)) continue;
+      const key = item.analysis.file_hash;
+      const signature = JSON.stringify([item.analysis.extraction_id,item.drawing,item.analysis.ai_raw]);
+      if (candidateFingerprints.current.get(key)===signature) continue;
+      candidateFingerprints.current.set(key,signature);
+      candidateQueue.current?.enqueue(key,async()=>{const result=await api.captureDrawingCandidate(item.file,item.analysis,item.drawing); if(result.status!=="saved") throw new api.ApiRequestError(result.status === "benchmark_excluded" ? "Held-out benchmark excluded from training." : "Automatic capture disabled by backend settings.",409,0);});
+    }
+  },[file,analysis,drawing,batchItems,activeBatchId,settings?.auto_dataset_capture]);
+
   const recalc = useCallback(async (
     nextRows: CostRow[],
     overrides?: {
@@ -3555,6 +3627,7 @@ export default function Page() {
       selling_price_override?: number | null;
     }
   ) => {
+    const calculationVersion = ++calculationVersionRef.current;
     const updated = nextRows.map((row) => ({
       ...row,
       costingQty: Math.max(0, Number(row.costingQty || 0)),
@@ -3562,21 +3635,27 @@ export default function Page() {
       cost: Math.max(0, Number(row.costingQty || 0)) * Math.max(0, Number(row.rate || 0))
     }));
     setRows(updated);
-
+    const costsChanged = updated.length !== rows.length || updated.some(row=>{const previous=rows.find(old=>old.id===row.id);return !previous || previous.costingQty!==row.costingQty || previous.rate!==row.rate || previous.category!==row.category;});
+    if (!overrides && costsChanged) setFinalPriceOverride(null);
     const commercialValues = overrides || {
       material_wastage_override: commercialAmountOverrides.material_wastage,
       overhead_override: commercialAmountOverrides.overhead,
       markup_override: commercialAmountOverrides.markup,
-      selling_price_override: finalPriceOverride
+      selling_price_override: costsChanged ? null : finalPriceOverride
     };
 
     // Cost Sheet must never wait on the backend to show the current totals.
     // Calculate from the exact visible rows first, then let FastAPI verify/sync.
     const localSummary = calculateSummaryLocal(updated, commercialValues);
     setSummary(localSummary);
+    setAnalysis(current => current ? {...current, ai_raw:normalizeSingleSolidParts(current.ai_raw||{}), rows: updated, summary: localSummary} : current);
+    if (activeBatchId) {
+      const next = batchItemsRef.current.map(item => item.id === activeBatchId ? {...item, rows: updated, summary: localSummary, analysis: {...item.analysis, ai_raw:normalizeSingleSolidParts(item.analysis.ai_raw||{}), rows: updated, summary: localSummary}} : item);
+      batchItemsRef.current = next; setBatchItems(next);
+    }
 
     try {
-      const serverSummary = await api.calculateQuote(updated, commercialValues);
+      const serverSummary = await api.calculateQuote(updated, {...commercialValues, material_wastage_pct: localSummary.material_wastage_pct, overhead_pct: localSummary.overhead_pct, markup_pct: localSummary.markup_pct});
       const serverDirect = Number(serverSummary?.direct_cost || 0);
       const localDirect = Number(localSummary.direct_cost || 0);
       const serverLooksValid = Number.isFinite(serverDirect)
@@ -3586,13 +3665,15 @@ export default function Page() {
 
       // Never let a stale/empty backend response erase valid totals that are
       // already visible from the current Cost Sheet rows.
-      if (serverLooksValid) {
+      if (serverLooksValid && calculationVersion === calculationVersionRef.current) {
         setSummary(serverSummary);
       }
     } catch {
       setMsg("Totals calculated locally. Backend sync will retry automatically.");
     }
   }, [
+    activeBatchId,
+    rows,
     calculateSummaryLocal,
     commercialAmountOverrides.material_wastage,
     commercialAmountOverrides.overhead,
@@ -3685,7 +3766,7 @@ export default function Page() {
     }
   };
 
-  const analyze = async () => {
+  const analyze = async (forceAI = false) => {
     const selectedFiles = allSourceFiles;
     processEndedRef.current = false;
 
@@ -3694,6 +3775,10 @@ export default function Page() {
       return;
     }
 
+    // Persist the input before a long AI request, even if the regular autosave
+    // is suspended while Analyze is busy. Preserve the original File objects.
+    const sourceSnapshot=captureCurrentWorkflowSnapshot();
+    void persistLocalWorkspace(sourceSnapshot).then(()=>setLocalDraftStates(current=>({...current,[sourceSnapshot.datasetId]:true}))).catch(()=>setLocalDraftStates(current=>({...current,[sourceSnapshot.datasetId]:false})));
     // Reset only the current analysis result. Uploaded source files remain intact.
     setAnalysis(null);
     setDrawing(null);
@@ -3722,8 +3807,8 @@ export default function Page() {
     if (selectedFiles.length === 1) {
       const selected = selectedFiles[0];
       try {
-        const rawResult = await analyzeSourceResilient(selected);
-        const result = enrichPartSummary(rawResult);
+        const rawResult = await analyzeSourceResilient(selected, forceAI);
+        const result = initializeQuotationMaterial(validateCategoryResult(enrichPartSummary(rawResult)));
         const workspace: BatchWorkspace = {
           id: `${result.file_hash}-0`,
           file: selected,
@@ -3832,8 +3917,76 @@ export default function Page() {
     }
   };
 
+  const reanalyzeCategory = async () => {
+    const target = validQuotationCategory(pendingCategory);
+    if (!target || !analysis || !drawing || busy || categoryReanalysisRef.current) return;
+    if (!Number.isSafeInteger(drawing.quantity) || drawing.quantity < 1) {setPendingCategory("");setMsg("Enter a valid product quantity before reanalysis.");return;}
+    const workspace = batchItemsRef.current.find(item => item.id === activeBatchId);
+    const selected = workspace?.file || drawingPreviewSource;
+    if (!isBrowserFile(selected)) {setPendingCategory("");setMsg("Original drawing is unavailable. Restore or upload the original source before reanalysis.");return;}
+    const previous = analysis;
+    const lifecycle = artifactLifecycleRef.current;
+    categoryReanalysisRef.current = true;
+    setBusy(true);
+    setAnalyzeProgress(`Reanalyzing for ${target}`);
+    setMsg(`Reanalyzing original drawing for ${target}…`);
+    try {
+      const snapshot = captureCurrentWorkflowSnapshot();
+      await persistLocalWorkspace(snapshot);
+      let response: AnalysisResponse;
+      if (isModelSource(selected)) {
+        const extension = selected.name.split(".").pop()?.toLowerCase() || "";
+        if (["step", "stp", "iges", "igs"].includes(extension)) {
+          const cad = await inspectCadFile(selected).catch(() => null);
+          try { response = await api.analyzeCadFile(selected, cad, target, drawing.quantity); }
+          catch (error) { if (!cad || cad.parser_status !== "parsed") throw error; response = await api.analyzeCad(cad, target, drawing.quantity); }
+        } else response = await api.analyzeCad(await inspectCadFile(selected), target, drawing.quantity);
+      } else response = await api.analyzeDrawing(selected, true, target, drawing.quantity);
+      if (artifactLifecycleRef.current !== lifecycle || processEndedRef.current) return;
+      if (response.file_hash !== previous.file_hash || response.ai_raw?.category_reanalysis !== target) {
+        throw new Error("Source or category mismatch. Check that frontend and backend use the same release.");
+      }
+      const result = response;
+      const nextDrawing = {...result.drawing, quantity:drawing.quantity};
+      const raw: AIExtraction = refreshCategoryPredictions(cleanExtractedFeatures({...result.ai_raw, product_quantity:nextDrawing.quantity, quotation_scope: previous.ai_raw?.quotation_scope || scopes[0]}),nextDrawing);
+      nextDrawing.thickness_mm = simpleReviewThickness(raw,nextDrawing,target);
+      const weight = reviewWeights(raw,nextDrawing,target);
+      nextDrawing.weight_kg = weight.effective;
+      raw.thickness_mm = nextDrawing.thickness_mm || null;
+      raw.weight_kg = nextDrawing.weight_kg || null;
+      if(weight.source === "Predicted / CAD" && raw.weight_source !== "cad_solid_volume") raw.weight_source="geometry_prediction";
+      if(weight.candidate && weight.source === "Detected weight — unverified") raw.weight_source="detected_unverified";
+      const scope = raw.quotation_scope || scopes[0];
+      const base = result.rows || [];
+      // Rebuild only this drawing's costs. Source-grounded operations remain;
+      // geometry-dependent material and quantity are recalculated for the selection.
+      const scoped = target === "Standard Components" && scope === scopes[0] ? base.filter(row=>row.id.startsWith("bom-purchase-")) : scopedRows(base,scope);
+      const nextRows = reviewFeatureRows(reviewedMaterialRows(scoped,raw,nextDrawing,target,scope,rates,stockDensity(nextDrawing.material)),raw,nextDrawing,scope,rates);
+      const nextSummary = calculateSummaryLocal(nextRows, {material_wastage_override:commercialAmountOverrides.material_wastage, overhead_override:commercialAmountOverrides.overhead, markup_override:commercialAmountOverrides.markup, selling_price_override:finalPriceOverride});
+      const nextAnalysis = {...result, drawing:nextDrawing, rows:nextRows, summary:nextSummary, ai_raw:{...raw,scope_base_rows:base,scope_applied:scope,category_applied:target}, dfm:undefined, bom:undefined};
+      const nextWorkspace: BatchWorkspace = {id:activeBatchId || `${result.file_hash}-0`,file:selected,analysis:nextAnalysis,drawing:nextDrawing,rows:nextRows,summary:nextSummary};
+      ++calculationVersionRef.current;
+      categoryArtifactVersionRef.current[result.file_hash]=(categoryArtifactVersionRef.current[result.file_hash]||0)+1;
+      setPremiumEstimate(null);
+      editedReviewHashRef.current = result.file_hash;
+      setQuotationCategory(""); // explicit per-source selection must not filter other batch drawings
+      setAnalysis(nextAnalysis);setDrawing(nextDrawing);setRows(nextRows);setSummary(nextSummary);
+      setActiveBatchId(nextWorkspace.id);
+      replaceBatchItems(activeBatchId ? batchItemsRef.current.map(item=>item.id===activeBatchId?nextWorkspace:item) : [nextWorkspace]);
+      setDfmReports(current=>current.filter(item=>item.file_hash!==result.file_hash));
+      setBomReports(current=>current.filter(item=>item.file_hash!==result.file_hash));
+      acceptParallelArtifacts(nextWorkspace);
+      setMsg(`Reanalysis complete for ${target}. Check predicted and missing values before continuing.`);
+    } catch (error) {
+      setMsg(`Reanalysis failed. Previous review retained. ${error instanceof Error ? error.message : "Try again."}`);
+    } finally {
+      categoryReanalysisRef.current=false;setPendingCategory("");setAnalyzeProgress("");setBusy(false);
+    }
+  };
+
   const refreshPremiumEstimate = useCallback(async (targetDrawing = drawing, targetRows = rows, targetAnalysis = analysis) => {
     if (!targetDrawing || !targetAnalysis) return;
+    const version = ++premiumVersionRef.current;
     setPremiumBusy(true);
     try {
       const result = await api.getPremiumEstimate({
@@ -3841,11 +3994,11 @@ export default function Page() {
         rows: targetRows,
         ai_raw: (targetAnalysis.ai_raw || {}) as Record<string, unknown>
       });
-      setPremiumEstimate(result);
+      if (version === premiumVersionRef.current) setPremiumEstimate(result);
     } catch (error) {
       console.warn("Premium estimate unavailable", error);
     } finally {
-      setPremiumBusy(false);
+      if (version === premiumVersionRef.current) setPremiumBusy(false);
     }
   }, [analysis, drawing, rows]);
 
@@ -3913,29 +4066,140 @@ export default function Page() {
     setEstimatorAnswer(answer);
   }, [estimatorQuestion, premiumEstimate]);
 
+  // A review edit is a draft, not an approval or a training label. Keep the
+  // current drawing, engineering payload and material rows in the same transaction.
+  // Apply late-arriving Rate Master values to every unresolved material row.
+  // Never substitute a different grade or overwrite an operator's negotiated rate.
+  useEffect(() => {
+    if (!drawing || !analysis || !rows.length || busy) return;
+    const repaired = fillMissingStandardRates(fillMissingMaterialRates(repairMissingMaterialQuantity(rows,analysis.ai_raw||{},drawing,categoryOf(analysis.ai_raw),analysis.ai_raw?.quotation_scope||scopes[0]), rates, drawing.material),rates,drawing,categoryOf(analysis.ai_raw));
+    const next=revisionSourceQuoteId ? repaired : applyStockPricing(repaired,analysis.ai_raw||{},drawing,categoryOf(analysis.ai_raw),analysis.ai_raw?.quotation_scope||scopes[0],rates);
+    if (next !== rows) void recalc(next);
+  }, [drawing, analysis?.ai_raw, analysis?.file_hash, rates, rows, recalc, busy, revisionSourceQuoteId]);
+
+  useEffect(() => {
+    if (!batchItemsRef.current.length || busy) return;
+    let changed=false;
+    const updated=batchItemsRef.current.map(item=>{
+      if(item.id===activeBatchId)return item;
+      const repaired=fillMissingStandardRates(fillMissingMaterialRates(repairMissingMaterialQuantity(item.rows,item.analysis.ai_raw||{},item.drawing,categoryOf(item.analysis.ai_raw),item.analysis.ai_raw?.quotation_scope||scopes[0]),rates,item.drawing.material),rates,item.drawing,categoryOf(item.analysis.ai_raw));
+      const next=revisionSourceQuoteId ? repaired : applyStockPricing(repaired,item.analysis.ai_raw||{},item.drawing,categoryOf(item.analysis.ai_raw),item.analysis.ai_raw?.quotation_scope||scopes[0],rates);
+      if(next===item.rows)return item;
+      changed=true;
+      const nextSummary=calculateSummaryLocal(next,{material_wastage_pct:item.summary.material_wastage_pct,overhead_pct:item.summary.overhead_pct,markup_pct:item.summary.markup_pct,material_wastage_override:item.commercialAmountOverrides?.material_wastage,overhead_override:item.commercialAmountOverrides?.overhead,markup_override:item.commercialAmountOverrides?.markup,selling_price_override:null});
+      return {...item,rows:next,summary:nextSummary,finalPriceOverride:null,analysis:{...item.analysis,ai_raw:normalizeSingleSolidParts(item.analysis.ai_raw||{}),rows:next,summary:nextSummary}};
+    });
+    if(changed)replaceBatchItems(updated);
+  },[rates,batchItems,activeBatchId,busy,calculateSummaryLocal,revisionSourceQuoteId]);
+
+  const applyReviewEdit = (nextDrawing: DrawingDetails, nextRaw: AIExtraction, nextCustomer = customer, preserveCostEdits = true, selectedMaterialRate?: RateItem) => {
+    if (!analysis || !drawing) return;
+    calculationVersionRef.current += 1;
+    editedReviewHashRef.current = analysis.file_hash;
+    nextRaw=refreshCategoryPredictions(normalizeSingleSolidParts(nextRaw),nextDrawing);
+    const derivedThickness=simpleReviewThickness(nextRaw,nextDrawing,categoryOf(nextRaw));
+    if(!nextRaw.manual_review_fields?.thickness_mm&&(!nextDrawing.thickness_mm||nextRaw.thickness_basis==="v130 derived wall")&&derivedThickness>0)nextRaw={...nextRaw,thickness_basis:"v130 derived wall"};
+    nextDrawing={...nextDrawing,thickness_mm:derivedThickness};
+    const selectedWeight = reviewWeights(nextRaw,nextDrawing,categoryOf(nextRaw));
+    nextDrawing = {...nextDrawing, weight_kg: selectedWeight.effective};
+    const raw: AIExtraction = {
+      ...nextRaw, review_draft_edited: true,
+      drawing_no: nextDrawing.drawing_no, revision: nextDrawing.revision,
+      description: nextDrawing.description, material: nextDrawing.material === drawing.material || [nextRaw.material?.family,nextRaw.material?.grade,nextRaw.material?.specification].filter(Boolean).join(" ") === nextDrawing.material
+        ? nextRaw.material : {family: nextDrawing.material, grade: "", specification: ""},
+      thickness_mm: nextDrawing.thickness_mm || null, weight_kg: nextDrawing.weight_kg || null,
+      drawing_stated_weight_kg: selectedWeight.printed || undefined,
+      weight_source: selectedWeight.source === "Drawing stated" ? "drawing_stated" : selectedWeight.source === "Predicted / CAD" ? (nextRaw.weight_source === "cad_solid_volume" ? "cad_solid_volume" : "geometry_prediction") : selectedWeight.source === "AI-read drawing weight" ? "ai_candidate_review_required" : selectedWeight.source === "Detected weight — unverified" ? "detected_unverified" : nextRaw.weight_source,
+      product_quantity: nextDrawing.quantity,
+    };
+    const scope = raw.quotation_scope || scopes[0];
+    const category = categoryOf(raw);
+    const previousScope = analysis.ai_raw?.quotation_scope || scopes[0];
+    const previousCategory = categoryOf(analysis.ai_raw);
+    const changedScope = scope !== previousScope;
+    const changedCategory = category !== previousCategory;
+    const baseRows = raw.scope_base_rows || rows;
+    const selectedRows = category === "Standard Components" && scope === scopes[0]
+      ? rows.filter(row => row.id.startsWith("bom-purchase-"))
+      : scopedRows(changedScope || (previousCategory === "Standard Components" && changedCategory) ? baseRows : rows, scope);
+    let nextRows = reviewFeatureRows(reviewedMaterialRows(selectedRows, raw, nextDrawing, category, scope, rates, stockDensity(nextDrawing.material),!selectedMaterialRate),raw,nextDrawing,scope,rates);
+    if (preserveCostEdits) nextRows=preserveCostSheetMaterialRow(rows,nextRows,reviewedEngineeringData||{},raw,drawing,nextDrawing);
+    if (selectedMaterialRate) nextRows = nextRows.map(row => row.id === "reviewed-raw-material" ? {...row, rate: selectedMaterialRate.price, rateId: selectedMaterialRate.id, rateSource: "Manual Override · selected kg rate", criticalScore: selectedMaterialRate.critical_score, cost: row.costingQty * selectedMaterialRate.price} : row);
+    const synchronizedRaw = {...raw, scope_applied: scope, category_applied: category,
+      ...(changedScope || category === "Standard Components" ? {scope_base_rows: baseRows} : {})};
+    const costsChanged = nextRows.length!==rows.length || nextRows.some(row=>{const old=rows.find(r=>r.id===row.id);return !old||old.costingQty!==row.costingQty||old.rate!==row.rate||old.category!==row.category;});
+    if(costsChanged) setFinalPriceOverride(null);
+    const nextSummary = calculateSummaryLocal(nextRows, {
+      material_wastage_override: commercialAmountOverrides.material_wastage,
+      overhead_override: commercialAmountOverrides.overhead,
+      markup_override: commercialAmountOverrides.markup,
+      selling_price_override: costsChanged ? null : finalPriceOverride
+    });
+    const nextAnalysis = {...analysis, drawing: nextDrawing, rows: nextRows, summary: nextSummary, ai_raw: synchronizeReviewDimensions(synchronizedRaw,nextDrawing), engineering_intelligence: synchronizedRaw.engineering_intelligence || analysis.engineering_intelligence};
+    setCustomer(nextCustomer);
+    setDrawing(nextDrawing);
+    setAnalysis(nextAnalysis);
+    setRows(nextRows);
+    setSummary(nextSummary);
+    if (activeBatchId) replaceBatchItems(batchItemsRef.current.map(item => item.id === activeBatchId
+      ? {...item, analysis: nextAnalysis, drawing: nextDrawing, rows: nextRows, summary: nextSummary} : item));
+    // The existing workspace autosave persists this complete state to IndexedDB
+    // and Firebase. Sidebar navigation flushes that same snapshot immediately.
+  };
+
+  const changeReviewField = <K extends keyof DrawingDetails,>(key: K, value: DrawingDetails[K]) => {
+    if (!drawing || !analysis) return;
+    const raw = {...(reviewedEngineeringData || {}), manual_review_fields: {...analysis.ai_raw?.manual_review_fields, [key]: true}, review_confirmations: {...analysis.ai_raw?.review_confirmations, [key]: ""}};
+    applyReviewEdit({...drawing, [key]: value}, key === "weight_kg" ? {...raw, weight_source: "manual", drawing_stated_weight_kg: reviewWeights(reviewedEngineeringData,drawing,categoryOf(reviewedEngineeringData)).printed || undefined} : raw);
+  };
+
+  const editQuotationMaterial = (value: string, selectedRate?: RateItem) => {
+    if (!drawing || !analysis) return;
+    const material = value.trim();
+    selectedRate=selectedRate||matchingRate(rates,material);
+    if (!material) {setMsg("Enter a material grade."); return;}
+    if(rows.filter(r=>r.category==="MATERIAL").length>1){setMsg("This drawing has multiple material lines. Edit each material in its own cost row.");return;}
+    if (material === drawing.material && !selectedRate) return;
+    const raw = {...(reviewedEngineeringData || {}), manual_review_fields: {...analysis.ai_raw?.manual_review_fields, material: true}, review_confirmations: {...analysis.ai_raw?.review_confirmations, material: ""}};
+    applyReviewEdit({...drawing, material}, raw, customer, true, selectedRate);
+  };
+
+  const applyCostSheetEngineeringEdit = (next: AIExtraction) => {
+    if (!drawing || !analysis || !reviewedEngineeringData) return;
+    const {drawing:updated, raw}=mergeCostSheetEngineeringEdit(reviewedEngineeringData,next,drawing);
+    applyReviewEdit(updated,raw,customer,true);
+  };
+
   const saveReview = async () => {
     if (!analysis || !drawing || busy) return;
 
+    const reviewedDrawing = {...drawing, drawing_no:reviewText(drawing.drawing_no).trim(), revision:reviewText(drawing.revision).trim(), description:reviewText(drawing.description).trim(), material:reviewText(drawing.material).trim(), thickness_mm:Number(reviewPositive(simpleReviewThickness(reviewedEngineeringData||{},drawing,categoryOf(reviewedEngineeringData))))||0, weight_kg:reviewWeights(reviewedEngineeringData,drawing,categoryOf(reviewedEngineeringData)).effective};
     // Capture the exact reviewed values first. Step 3 must never be blocked by
     // database latency, a history write, or a temporary backend persistence fault.
-    const raw = { ...analysis.ai_raw, thickness_mm: drawing.thickness_mm || null, weight_kg: drawing.weight_kg || null };
+    const selectedWeight = reviewWeights(reviewedEngineeringData,drawing,categoryOf(reviewedEngineeringData));
+    const raw = { ...reviewedEngineeringData, drawing_no:reviewedDrawing.drawing_no, revision:reviewedDrawing.revision, description:reviewedDrawing.description, review_saved: true, thickness_basis: !drawing.thickness_mm&&reviewedDrawing.thickness_mm>0?"v130 derived wall":reviewedEngineeringData?.thickness_basis, thickness_mm: reviewedDrawing.thickness_mm || null, weight_kg: reviewedDrawing.weight_kg || null, drawing_stated_weight_kg: selectedWeight.printed || undefined, weight_source: selectedWeight.source === "Drawing stated" ? "drawing_stated" : selectedWeight.source === "Predicted / CAD" ? (reviewedEngineeringData?.weight_source === "cad_solid_volume" ? "cad_solid_volume" : "geometry_prediction") : selectedWeight.source === "AI-read drawing weight" ? "ai_candidate_review_required" : selectedWeight.source === "Detected weight — unverified" ? "detected_unverified" : reviewedEngineeringData?.weight_source };
     const scope = raw.quotation_scope || scopes[0];
     const category = categoryOf(raw);
+    if (category === "Review Required") {setMsg("Select the manufacturing category before continuing.");return;}
+    if (categoryNeedsConfirmation(quotationCategory, category)) {setMsg(categoryMismatch(quotationCategory, category) || "Confirm the selected manufacturing category before continuing.");return;}
+    if (!Number.isInteger(drawing.quantity) || drawing.quantity < 1) {setMsg("Enter a valid product quantity.");return;}
     const scopeChanged = scope !== (raw.scope_applied || scopes[0]);
     const categoryChanged = category !== (raw.category_applied || "");
     const wasStandard = raw.category_applied === "Standard Components";
     const baseRows = raw.scope_base_rows || rows;
-    const reviewRows = category === "Standard Components" && scope === scopes[0]
+    const scopedReviewRows = category === "Standard Components" && scope === scopes[0]
       ? rows.filter(row => row.id.startsWith("bom-purchase-"))
-      : scopeChanged || wasStandard && categoryChanged ? scopedRows(baseRows, scope) : rows;
+      : scopeChanged || wasStandard && categoryChanged ? scopedRows(baseRows, scope) : scopedRows(rows, scope);
+    const reviewRows = preserveCostSheetMaterialRow(rows,reviewFeatureRows(reviewedMaterialRows(scopedReviewRows, raw, reviewedDrawing, category, scope, rates, stockDensity(reviewedDrawing.material)),raw,reviewedDrawing,scope,rates),reviewedEngineeringData||{},raw,drawing,reviewedDrawing);
+    setDrawing(reviewedDrawing);
     const reviewRaw = { ...raw, scope_applied: scope, category_applied: category,
       ...(scopeChanged || category === "Standard Components" ? {scope_base_rows: baseRows} : {}) };
-    setAnalysis({ ...analysis, ai_raw: reviewRaw });
+    setAnalysis({ ...analysis, drawing: reviewedDrawing, rows: reviewRows, ai_raw: reviewRaw });
     if (reviewRows !== rows) void recalc(reviewRows);
-    if (activeBatchId) replaceBatchItems(batchItemsRef.current.map(item => item.id === activeBatchId ? {...item, analysis: {...analysis, ai_raw: reviewRaw}, drawing, rows: reviewRows, summary: calculateSummaryLocal(reviewRows)} : item));
-    if (scopeChanged || categoryChanged && category === "Standard Components") {
+    if (activeBatchId) replaceBatchItems(batchItemsRef.current.map(item => item.id === activeBatchId ? {...item, analysis: {...analysis, ai_raw: reviewRaw, drawing: reviewedDrawing}, drawing: reviewedDrawing, rows: reviewRows, summary: calculateSummaryLocal(reviewRows,{material_wastage_override:commercialAmountOverrides.material_wastage,overhead_override:commercialAmountOverrides.overhead,markup_override:commercialAmountOverrides.markup,selling_price_override:finalPriceOverride})} : item));
+    if (analysis.file_hash) {
       const lifecycle = artifactLifecycleRef.current;
-      void api.generateBom({fileHash: analysis.file_hash, filename: file?.name || drawing.drawing_no, drawing, rows: reviewRows, aiRaw: reviewRaw}).then(report => {
+      void api.generateBom({fileHash: analysis.file_hash, filename: file?.name || reviewedDrawing.drawing_no, drawing: reviewedDrawing, rows: reviewRows, aiRaw: reviewRaw}).then(report => {
         if (artifactLifecycleRef.current !== lifecycle) return;
         setBomReports(current => [...current.filter(item => item.file_hash !== report.file_hash), report]);
         setSelectedBomId(report.id);
@@ -3945,13 +4209,13 @@ export default function Page() {
     const reviewPayload = {
       extraction_id: analysis.extraction_id,
       file_hash: analysis.file_hash,
-      drawing,
+      drawing: reviewedDrawing,
       rows: reviewRows,
       ai_raw: reviewRaw
     };
 
     const revisionPayload = {
-      drawing,
+      drawing: reviewedDrawing,
       summary: calculateSummaryLocal(reviewRows),
       rows: reviewRows,
       ai_raw: reviewRaw,
@@ -3989,17 +4253,36 @@ export default function Page() {
   };
 
 
-  const onCostCellChanged = async (event: CellValueChangedEvent<CostRow>) => {
+  const onCostCellChanged = async (event: CellEditRequestEvent<CostRow>) => {
     if (!event.data) return;
 
-    const edited = { ...event.data };
     const field = String(event.colDef.field || "");
+    const editedId = event.data.id;
+    const current = rows.find(row => row.id === editedId);
+    if (!current) return;
+    const edited = editCostLine(current, field, event.newValue);
+    if (!edited) {setMsg(field === "cost" && current.rate <= 0 ? "Enter a positive rate before editing the amount." : "Enter a valid non-negative value.");return;}
+    if(current.id==="reviewed-raw-material" && ((field==="category"&&edited.category!=="MATERIAL")||(field==="unit"&&edited.unit.toLowerCase()!=="kg"))){setMsg("The reviewed raw material row uses kg. Change the drawing material or add a separate cost line instead.");return;}
+    // A changed cost input invalidates a previously negotiated final total.
+    const costAffectingEdit = ["cost","costingQty","rate","item","category","unit"].includes(field);
+    if (costAffectingEdit) setFinalPriceOverride(null);
+    const costOverrides = {material_wastage_override: commercialAmountOverrides.material_wastage, overhead_override: commercialAmountOverrides.overhead, markup_override: commercialAmountOverrides.markup, selling_price_override: costAffectingEdit ? null : finalPriceOverride};
 
+    if(current.stockUnitWeightKg && ((field==="unit" && edited.unit!==current.unit)||(field==="category" && edited.category!=="MATERIAL"))){setMsg("Stock unit is determined by the selected stock size. Edit material geometry instead.");return;}
+    if(field==="costingQty" && (edited.category==="MATERIAL"||edited.id.startsWith("review-feature-")||edited.id.startsWith("bom-purchase-auto-")||edited.id==="reviewed-raw-material")) edited.manualQuantity=true;
+    if(field==="rate"&&!edited.rateId)edited.rateSource="Manual Override";
     if (field === "item") {
-      const selectedRate = rates.find(
-        (rate) => rate.active && rateChoiceLabel(rate) === edited.item
-      );
+      const candidates = rates.filter(rate => rate.active && rate.category === current.category && rateChoiceLabel(rate) === edited.item);
+      const selectedRate = candidates.length === 1 ? candidates[0] : undefined;
+      if(candidates.length>1){setMsg("Multiple Rate Master entries match this item. Resolve the duplicate rates first.");return;}
+      if (edited.id === "reviewed-raw-material" && selectedRate && (selectedRate.category !== "MATERIAL" || !["kg","kgs","kilogram","kilograms","inr/kg","₹/kg"].includes(selectedRate.unit.toLowerCase().trim()))) { setMsg("Select a material rate per kg for this row.");return; }
 
+      if (current.category === "MATERIAL" && selectedRate && rows.filter(r=>r.category==="MATERIAL").length===1 && categoryOf(reviewedEngineeringData)!=="Assembly" && (analysis?.ai_raw?.quotation_scope||scopes[0])===scopes[0] && categoryOf(reviewedEngineeringData)!=="Standard Components") {
+        if(!["kg","kgs","kilogram","kilograms","inr/kg","₹/kg"].includes(selectedRate.unit.toLowerCase().trim())) {setMsg("Select a material rate per kg for this row.");return;}
+        editQuotationMaterial(rateChoiceLabel(selectedRate), selectedRate);
+        setMsg("Material, density, weight and costing updated from Rate Master.");
+        return;
+      }
       if (selectedRate) {
         edited.category = selectedRate.category;
         edited.rateId = selectedRate.id;
@@ -4010,7 +4293,7 @@ export default function Page() {
         edited.criticalScore = selectedRate.critical_score;
 
         await recalc(
-          rows.map((row) => row.id === edited.id ? edited : row)
+          rows.map((row) => row.id === edited.id ? edited : row), costOverrides
         );
         setMsg(`${rateChoiceLabel(selectedRate)} selected from Rate Master.`);
         return;
@@ -4022,7 +4305,7 @@ export default function Page() {
     // Always recalculate the quotation immediately after any editable cost-cell
     // change. This keeps line cost, direct cost and selling price in sync even
     // before the user decides whether a newly entered rate belongs in Rate Master.
-    await recalc(nextRows);
+    await recalc(nextRows, costOverrides);
 
     if (field === "rate") {
       const previousRate = Number(event.oldValue || 0);
@@ -4150,7 +4433,7 @@ export default function Page() {
       cellEditorParams: (p: { data?: CostRow }) => {
         const category = String(p.data?.category || "PROCESS").toUpperCase();
         const values = rates
-          .filter((rate) => rate.active && rate.category === category)
+          .filter((rate) => rate.active && rate.category === category && (category!=="MATERIAL"||rate.unit.toLowerCase()==="kg"))
           .map(rateChoiceLabel);
         const current = String(p.data?.item || "");
         return { values: Array.from(new Set([current, ...values].filter(Boolean))) };
@@ -4161,7 +4444,7 @@ export default function Page() {
     {
       field: "drawingQty",
       headerName: "Drawing Qty",
-      editable: true,
+      editable: p => !p.data?.stockCapacity,
       minWidth: 125
     },
     {
@@ -4169,9 +4452,10 @@ export default function Page() {
       headerName: "Cost Qty",
       editable: true,
       minWidth: 118,
-      valueParser: (p) => Number(p.newValue) || 0,
+      valueParser: (p) => p.newValue === "" || p.newValue == null ? NaN : Number(p.newValue),
       valueFormatter: (p) => {
         const value = Number(p.value || 0);
+        if (!Number.isFinite(value)||value<=0) return costInputLabel(value,"Enter quantity");
         const category = String(p.data?.category || "").toUpperCase();
         const unit = String(p.data?.unit || "");
 
@@ -4204,11 +4488,9 @@ export default function Page() {
       headerName: "Rate",
       editable: true,
       minWidth: 115,
-      valueParser: (p) => Number(p.newValue) || 0,
+      valueParser: (p) => p.newValue === "" || p.newValue == null ? NaN : Number(p.newValue),
       valueFormatter: (p) =>
-        Number(p.value || 0) === 0 && String(p.data?.rateSource || "").startsWith("RATE MISSING")
-          ? ""
-          : money(Number(p.value || 0))
+        Number(p.value || 0) <= 0 ? "Enter rate" : money(Number(p.value || 0))
     },
     {
       field: "rateSource",
@@ -4221,21 +4503,9 @@ export default function Page() {
       headerName: "Amount",
       editable: true,
       minWidth: 125,
-      valueParser: (p) => Number(p.newValue) || 0,
-      valueSetter: (p) => {
-        const desired = Number(p.newValue) || 0;
-        const qty = Number(p.data.costingQty) || 0;
-
-        p.data.cost = desired;
-        p.data.rate = qty > 0 ? desired / qty : desired;
-        p.data.rateSource = "Manual Override";
-        p.data.criticalScore = 100;
-        return true;
-      },
+      valueParser: (p) => p.newValue === "" || p.newValue == null ? NaN : Number(p.newValue),
       valueFormatter: (p) =>
-        Number(p.value || 0) === 0 && String(p.data?.rateSource || "").startsWith("RATE MISSING")
-          ? ""
-          : money(Number(p.value || 0))
+        p.data && costInputMissing(p.data) ? "Pending" : money(Number(p.value || 0))
     },
     {
       headerName: "Action",
@@ -4269,6 +4539,7 @@ export default function Page() {
   ], [rows, rates, catalog, drawing, analysis]);
 
   const saveQuotation = async (status = "Draft") => {
+    if (!status.toLowerCase().includes("draft") && categoryReviewBlocked()) {setMsg("Resolve failed or unconfirmed drawing categories before saving a final quotation.");return;}
     if (!drawing) return;
 
     const items = currentBatchPayload();
@@ -4278,16 +4549,21 @@ export default function Page() {
         customer,
         drawing,
         rows,
-        summary,
-        status
+        summary: liveCostSummary,
+        status,
+        draft_id: activeRemoteQuoteIdsRef.current.length===1&&!activeRemoteQuoteIdsRef.current[0].startsWith("LOCAL-")?activeRemoteQuoteIdsRef.current[0]:undefined
       });
       if (String(status).toLowerCase().includes("draft")) {
         const snapshot = captureCurrentWorkflowSnapshot();
-        await saveHistoryDraftSnapshot(quote.id, snapshot).catch(() => undefined);
+        await saveHistoryDraftSnapshot(quote.id, {...snapshot,remoteQuoteIds:[quote.id]}).catch(() => undefined);
         try { localStorage.setItem(LAST_DRAFT_QUOTE_KEY, quote.id); } catch {}
+        const oldLocalIds=activeRemoteQuoteIdsRef.current.filter(id=>id.startsWith("LOCAL-"));
+        await Promise.allSettled(oldLocalIds.map(id=>writeLocalHistoryRecord(id,undefined,true)));
+        setQuotes(current=>{const next=current.filter(q=>!oldLocalIds.includes(q.id));persistQuoteCache(next);return next;});
         activeRemoteQuoteIdsRef.current = [quote.id];
         saveWorkspaceToDatabase({ ...snapshot, remoteQuoteIds: [quote.id] }, [quote.id]);
       }
+      setQuotes(current=>{const next=[quote,...current.filter(q=>q.id!==quote.id)];persistQuoteCache(next);return next;});
       await refresh();
       setMsg(`Quotation ${quote.id} saved as ${status}.`);
       return;
@@ -4297,13 +4573,14 @@ export default function Page() {
       customer,
       quoteMode,
       items,
-      status
+      status,
+      activeRemoteQuoteIdsRef.current.length===(quoteMode==="merge"?1:items.length)&&activeRemoteQuoteIdsRef.current.every(id=>!id.startsWith("LOCAL-"))?activeRemoteQuoteIdsRef.current:[]
     );
 
     if (String(status).toLowerCase().includes("draft")) {
       const snapshot = captureCurrentWorkflowSnapshot();
       const ids = result.records.map((quote) => quote.id).filter(Boolean);
-      await Promise.all(ids.map((quoteId) => saveHistoryDraftSnapshot(quoteId, snapshot).catch(() => undefined)));
+      await Promise.all(ids.map((quoteId) => saveHistoryDraftSnapshot(quoteId, {...snapshot,remoteQuoteIds:ids}).catch(() => undefined)));
       if (ids.length) {
         try { localStorage.setItem(LAST_DRAFT_QUOTE_KEY, ids[ids.length - 1]); } catch {}
         activeRemoteQuoteIdsRef.current = ids;
@@ -4311,6 +4588,7 @@ export default function Page() {
       }
     }
 
+    setQuotes(current=>{const ids=result.records.map(q=>q.id);const next=[...result.records,...current.filter(q=>!ids.includes(q.id))];persistQuoteCache(next);return next;});
     await refresh();
 
     setMsg(
@@ -4331,26 +4609,29 @@ export default function Page() {
           customer,
           drawing,
           rows,
-          summary,
-          status: revisionSourceQuoteId ? "Revised" : "Completed"
+          summary: liveCostSummary,
+          status: revisionSourceQuoteId ? "Revised" : "Completed",
+          draft_id: activeRemoteQuoteIdsRef.current.length===1&&!activeRemoteQuoteIdsRef.current[0].startsWith("LOCAL-")?activeRemoteQuoteIdsRef.current[0]:undefined
         });
-        setQuotes((current) => [
-          ...current.filter((quote) => quote.id !== saved.id),
-          saved
-        ]);
+        const snapshot = captureCurrentWorkflowSnapshot();
+        await saveHistoryDraftSnapshot(saved.id,{...snapshot,remoteQuoteIds:[saved.id]}).catch(()=>undefined);
+        activeRemoteQuoteIdsRef.current=[];
+        saveWorkspaceToDatabase(snapshot,[saved.id]);
+        setQuotes(current=>{const next=[...current.filter(q=>q.id!==saved.id),saved];persistQuoteCache(next);return next;});
       } else {
         const saved = await api.saveBatchQuote(
           customer,
           quoteMode,
           items,
-          revisionSourceQuoteId ? "Revised" : "Completed"
+          revisionSourceQuoteId ? "Revised" : "Completed",
+          activeRemoteQuoteIdsRef.current.length===(quoteMode==="merge"?1:items.length)&&activeRemoteQuoteIdsRef.current.every(id=>!id.startsWith("LOCAL-"))?activeRemoteQuoteIdsRef.current:[]
         );
-        setQuotes((current) => [
-          ...current,
-          ...saved.records.filter(
-            (incoming) => !current.some((quote) => quote.id === incoming.id)
-          )
-        ]);
+        const snapshot=captureCurrentWorkflowSnapshot();
+        const ids=saved.records.map(q=>q.id);
+        await Promise.allSettled(ids.map(id=>saveHistoryDraftSnapshot(id,{...snapshot,remoteQuoteIds:ids})));
+        activeRemoteQuoteIdsRef.current=[];
+        saveWorkspaceToDatabase(snapshot,ids);
+        setQuotes(current=>{const next=[...current.filter(q=>!ids.includes(q.id)),...saved.records];persistQuoteCache(next);return next;});
       }
     } catch (error) {
       setMsg(
@@ -4362,16 +4643,16 @@ export default function Page() {
   };
 
   const renameSavedQuote = async (quote: QuoteRecord) => {
+    if (endingProcessRef.current) return;
     const currentName = quote.name || quote.description || quote.id;
     const nextName = window.prompt("Rename quotation", currentName)?.trim();
 
     if (!nextName || nextName === currentName) return;
 
     try {
-      const updated = await api.renameQuote(quote.id, nextName);
-      setQuotes((current) =>
-        current.map((item) => item.id === quote.id ? updated : item)
-      );
+      const updated = quote.id.startsWith("LOCAL-") ? {...quote,name:nextName,updated_at:new Date().toISOString()} : await api.renameQuote(quote.id, nextName);
+      if(quote.id.startsWith("LOCAL-"))await writeLocalHistoryRecord(quote.id,updated);
+      setQuotes(current=>{const next=current.map(item=>item.id===quote.id?updated:item);persistQuoteCache(next);return next;});
       setMsg(`Quotation renamed to "${nextName}".`);
     } catch (error) {
       setMsg(error instanceof Error ? error.message : "Rename failed.");
@@ -4381,32 +4662,41 @@ export default function Page() {
   const editSavedQuote = async (quote: QuoteRecord) => {
     const isDraft = String(quote.status || "").toLowerCase().includes("draft");
 
-    if (isDraft) {
+    if (busy) return;
+    calculationVersionRef.current+=1;
+    {
       const exactSnapshot = await loadHistoryDraftSnapshot(quote.id).catch(() => null);
       const remoteSnapshot = exactSnapshot
         ? null
         : await loadRemoteWorkspaceForQuote(quote.id);
       if (exactSnapshot || remoteSnapshot) {
-        const restoredSnapshot = await restorePreviewSourcesFromDataset(exactSnapshot || remoteSnapshot!);
+        let restoredSnapshot = await restorePreviewSourcesFromDataset(exactSnapshot || remoteSnapshot!);
+        if(restoredSnapshot.quoteMode==="separate"&&restoredSnapshot.batchItems.length>1&&quote.drawing){
+          const index=restoredSnapshot.remoteQuoteIds?.indexOf(quote.id)??-1;
+          const item=(index>=0?restoredSnapshot.batchItems[index]:undefined)||restoredSnapshot.batchItems.find(x=>x.drawing.drawing_no===quote.drawing_no&&x.drawing.revision===quote.revision);
+          if(item)restoredSnapshot={...restoredSnapshot,file:item.file,files:[item.file],sourceFiles:[item.file],modelFile:isVisualCadFormat(item.file)?item.file:null,batchItems:[item],activeBatchId:item.id,activeSourceKey:fileKey(item.file),previewSourceKey:fileKey(item.file),analysis:item.analysis,drawing:item.drawing,rows:item.rows,summary:item.summary,finalPriceOverride:null,commercialAmountOverrides:{material_wastage:null,overhead:null,markup:null}};
+        }
         const resumableSnapshot = {
-          ...restoredSnapshot,
-          remoteQuoteIds: Array.from(new Set([...(restoredSnapshot.remoteQuoteIds || []), quote.id]))
+          ...restoredSnapshot, archived: false,
+          datasetId: restoredSnapshot.archived || !isDraft ? createWorkspaceDatasetId() : restoredSnapshot.datasetId,
+          remoteQuoteIds: isDraft ? [quote.id] : []
         };
         restoringOngoingRef.current = true;
         applyPersistedWorkflow(resumableSnapshot, false);
         const resumeStep = Math.min(4, Math.max(1, Number(resumableSnapshot.step || 1)));
         setView("workflow");
         setStep(resumeStep);
-        setRevisionSourceQuoteId("");
+        setRevisionSourceQuoteId(isDraft ? "" : quote.id);
         processEndedRef.current = false;
-        try { localStorage.setItem(LAST_DRAFT_QUOTE_KEY, quote.id); } catch {}
-        await saveWorkflowDraft({ ...resumableSnapshot, view: "workflow", step: resumeStep, savedAt: new Date().toISOString() }).catch(() => undefined);
-        if (snapshotHasPreviewSource(resumableSnapshot)) {
+        if(isDraft) try { localStorage.setItem(LAST_DRAFT_QUOTE_KEY, quote.id); } catch {}
+        try{localStorage.removeItem(ENDED_WORKSPACE_KEY);}catch{}
+        await persistLocalWorkspace({ ...resumableSnapshot, view: "workflow", step: resumeStep, savedAt: new Date().toISOString() }).catch(() => undefined);
+        if (isDraft && !restoredSnapshot.archived && snapshotHasPreviewSource(resumableSnapshot)) {
           await saveHistoryDraftSnapshot(quote.id, resumableSnapshot).catch(() => undefined);
         }
-        saveWorkspaceToDatabase({ ...resumableSnapshot, remoteQuoteIds: [quote.id] }, [quote.id]);
+        saveWorkspaceToDatabase(resumableSnapshot);
         window.setTimeout(() => { restoringOngoingRef.current = false; }, 350);
-        setMsg(`Draft ${quote.id} continued from Quotation History with its saved drawing preview.`);
+        setMsg(`${isDraft ? "Draft continued" : "Quotation opened for revision"}: ${quote.id}.`);
         return;
       }
     }
@@ -4416,6 +4706,9 @@ export default function Page() {
       return;
     }
 
+    resetOngoingQuotationState("Opening saved quotation...");
+    processEndedRef.current=false;
+    setQuotationCategory("");
     setDrawing(quote.drawing);
     setRows(quote.rows);
     setSummary(quote.summary);
@@ -4426,6 +4719,7 @@ export default function Page() {
     setView("workflow");
     setStep(3);
     if (isDraft) {
+      activeRemoteQuoteIdsRef.current=[quote.id];
       try { localStorage.setItem(LAST_DRAFT_QUOTE_KEY, quote.id); } catch {}
     }
     setMsg(
@@ -4436,38 +4730,38 @@ export default function Page() {
   };
 
   const deleteSavedQuote = (quote: QuoteRecord) => {
-    setDeleteQuoteTarget(quote);
+    if (endingProcessRef.current || historyDeleteLock.current) return;
+    setDeleteQuoteTarget([quote]);
   };
 
   const confirmDeleteSavedQuote = async () => {
-    const quote = deleteQuoteTarget;
-    if (!quote) return;
-
-    setDeleteQuoteTarget(null);
-    const deletedIds = readDeletedQuoteIds();
-    deletedIds.add(quote.id);
-    try { localStorage.setItem(QUOTE_HISTORY_DELETED_KEY, JSON.stringify(Array.from(deletedIds))); } catch {}
-
-    setQuotes((current) => {
-      const next = current.filter((item) => item.id !== quote.id);
-      persistQuoteCache(next);
-      return next;
-    });
-    setMsg(`Quotation ${quote.id} deleted from history.`);
-
+    const targets = Array.from(new Map(deleteQuoteTarget.map(q => [q.id, q])).values());
+    if (!targets.length || historyDeleteLock.current) return;
+    historyDeleteLock.current = true;
+    setHistoryDeleting(true);
+    setDeleteQuoteTarget([]);
+    let removed = 0;
+    const failed: string[] = [];
+    const cleanupFailed: string[] = [];
     try {
-      await api.deleteQuote(quote.id);
-    } catch (error) {
-      const rollbackDeletedIds = readDeletedQuoteIds();
-      rollbackDeletedIds.delete(quote.id);
-      try { localStorage.setItem(QUOTE_HISTORY_DELETED_KEY, JSON.stringify(Array.from(rollbackDeletedIds))); } catch {}
-      setQuotes((current) => {
-        const next = current.some((item) => item.id === quote.id) ? current : [quote, ...current];
-        persistQuoteCache(next);
-        return next;
-      });
-      setMsg(error instanceof Error ? `Delete failed: ${error.message}` : "Delete failed. Quotation restored.");
-    }
+      // Serialize remote mutations: the existing API replaces a collection snapshot.
+      for (const quote of targets) {
+        try {
+          if (!quote.id.startsWith("LOCAL-")) await api.deleteQuote(quote.id);
+          try { await writeLocalHistoryRecord(quote.id,undefined,true); }
+          catch (error) { if (quote.id.startsWith("LOCAL-")) throw error; cleanupFailed.push(quote.id); }
+          const deletedIds = readDeletedQuoteIds();
+          deletedIds.add(quote.id);
+          try {
+            localStorage.setItem(QUOTE_HISTORY_DELETED_KEY, JSON.stringify(Array.from(deletedIds)));
+            if (localStorage.getItem(LAST_DRAFT_QUOTE_KEY) === quote.id) localStorage.removeItem(LAST_DRAFT_QUOTE_KEY);
+          } catch { cleanupFailed.push(quote.id); }
+          setQuotes(current => { const next = current.filter(item => item.id !== quote.id); persistQuoteCache(next); return next; });
+          removed++;
+        } catch (error) { failed.push(quote.id); console.warn("History deletion failed", quote.id, error); }
+      }
+      setMsg(`${removed} of ${targets.length} quotations deleted.${failed.length ? ` Failed (retained): ${failed.join(", ")}.` : ""}${cleanupFailed.length ? " Some local cache cleanup could not be confirmed." : ""}`);
+    } finally { historyDeleteLock.current = false; setHistoryDeleting(false); }
   };
 
   const confirmRateMasterSave = async () => {
@@ -4525,8 +4819,11 @@ export default function Page() {
 
   const generateQuotation = async () => {
     if (!drawing) return;
+    if (categoryReviewBlocked()) {setMsg("Resolve failed or unconfirmed drawing categories before generating a quotation.");return;}
+    if (missingCostRateRows.length) {setMsg("Complete missing material weights and rates before generating a quotation.");return;}
 
     const items = currentBatchPayload();
+    if(items.some(item=>!item.rows.length||item.rows.some(costInputMissing))){setMsg("Complete missing cost quantities and rates for every drawing before generating the quotation.");return;}
 
     if (items.length <= 1) {
       const quotationCadPreview = quotationCadPreviewRef.current;
@@ -4599,8 +4896,9 @@ export default function Page() {
 
     // Rate Master should open immediately from cached state. Refresh only its
     // two required resources in parallel instead of waiting for dashboard/history.
-    void Promise.allSettled([api.getRates(), api.getRateCatalog()]).then(([rateResult, catalogResult]) => {
+    void Promise.allSettled([api.getRates(setRateCloudStatus), api.getRateCatalog()]).then(([rateResult, catalogResult]) => {
       if (rateResult.status === "fulfilled") setRates(rateResult.value);
+      else setRateCloudStatus("unavailable");
       if (catalogResult.status === "fulfilled") setCatalog(catalogResult.value);
     });
   };
@@ -4633,11 +4931,13 @@ export default function Page() {
   };
 
   const filteredRates = rates.filter((rate) => {
-    const tabOk = rateTab === "ALL" || rate.category === rateTab;
+    const tabOk = rateTab === "ALL" || (rateTab === "SHEETS" ? rate.category === "MATERIAL" && rate.unit === "sheet" : rateTab === "STOCK" ? rate.category === "MATERIAL" && /^(bar|length)$/.test(rate.unit) : rateTab === "MATERIAL" ? rate.category === "MATERIAL" && !/^(sheet|bar|length)$/.test(rate.unit) : rate.category === rateTab);
     const q = rateSearch.trim().toLowerCase();
     const searchOk = !q || `${rate.name} ${rate.grade} ${rate.unit}`.toLowerCase().includes(q);
     return tabOk && searchOk;
   });
+
+  const showRateGrade = rateTab === "MATERIAL" || rateTab === "STOCK" || (rateTab === "ALL" && filteredRates.some(rate => rate.category === "MATERIAL"));
 
   const updateRateLocal = (id: string, patch: Partial<RateItem>) => {
     setRates((current) => current.map((rate) => rate.id === id ? { ...rate, ...patch } : rate));
@@ -4686,7 +4986,7 @@ export default function Page() {
 
   const materialUnitOptions = Array.from(new Set([
     draftRate.category === "MATERIAL" ? draftRate.unit : "",
-    "kg", "g", "ton", "sheet", "piece"
+    "kg", "g", "ton", "sheet", "bar", "length", "piece"
   ].filter(Boolean)));
 
   const processUnitOptions = Array.from(new Set([
@@ -4719,7 +5019,7 @@ export default function Page() {
     Array.from(new Set([
       rate.unit,
       ...(rate.category === "MATERIAL"
-        ? ["kg", "g", "ton", "sheet", "piece"]
+        ? ["kg", "g", "ton", "sheet", "bar", "length", "piece"]
         : rate.category === "PROCESS"
           ? ["sec", "min", "hr", "job", "bend", "operation", "kg", "m·mm", "inch", "m", "hole", "stud"]
           : rate.category === "LABOUR"
@@ -4831,13 +5131,11 @@ export default function Page() {
     snapshot.savedAt = new Date().toISOString();
 
     saveWorkspaceToDatabase(snapshot);
-    await Promise.allSettled([
-      saveWorkflowDraft(snapshot),
-      saveWorkspaceDataset(snapshot)
-    ]);
+    await persistLocalWorkspace(snapshot);
   };
 
   const navigateToView = (target: View) => {
+    if (endingProcessRef.current) return;
     if (hasActiveDrawing) {
       void saveCurrentWorkspaceNow(target).catch((error) => {
         console.warn(`Could not persist quotation before opening ${target}.`, error);
@@ -4878,7 +5176,8 @@ export default function Page() {
   const restoreWorkspaceDataset = async (datasetId: string) => {
     const saved = await loadWorkspaceDataset(datasetId);
     if (!saved) return;
-
+    if(saved.archived){setView("quotes");setMsg("This process has ended. Reopen it from Quotation History.");return;}
+    processEndedRef.current=false;
     applyPersistedWorkflow(saved, true);
     setMsg(
       `${saved.datasetName || "Workspace dataset"} restored. Last saved ${
@@ -4897,8 +5196,10 @@ export default function Page() {
     const datasetId = snapshot.datasetId;
     if (!datasetId) return;
 
-    const previous = remoteWorkspaceSaveQueueRef.current.get(datasetId) || Promise.resolve();
-    const next = previous.catch(() => undefined).then(async () => {
+    // Empty navigation/category-selection screens do not need cloud documents.
+    if(!snapshot.drawing && !snapshot.analysis && !snapshot.file && !snapshot.modelFile && !snapshot.files?.length && !snapshot.sourceFiles?.length && !snapshot.batchItems?.length && !quoteIds.length && !snapshot.remoteQuoteIds?.length) return;
+    const capturedQuoteIds = [...(snapshot.remoteQuoteIds || []), ...quoteIds];
+    remoteWorkspaceSaveQueueRef.current?.enqueue(datasetId,async () => {
       const candidates = [
         ...(snapshot.sourceFiles || []),
         ...(snapshot.files || []),
@@ -4910,38 +5211,25 @@ export default function Page() {
 
       const uploadedRefs = await Promise.all(uniqueFiles.map(async (selected) => {
         const sourceKey = fileKey(selected);
-        const cacheKey = `${datasetId}::${sourceKey}`;
-        const cached = remoteWorkspaceFileCacheRef.current.get(cacheKey);
-        if (cached) return cached;
-
-        try {
-          const uploaded = await api.uploadWorkspaceFile(
-            datasetId,
-            selected,
-            isVisualCadFormat(selected) ? "model" : "drawing"
-          );
-          const ref = { ...uploaded, mime_type: selected.type || "application/octet-stream", lastModified: selected.lastModified, sourceKey };
-          remoteWorkspaceFileCacheRef.current.set(cacheKey, ref);
-          return ref;
-        } catch (error) {
-          console.warn(`Workspace source upload deferred for ${selected.name}`, error);
-          return null;
-        }
+        const uploaded = await api.uploadWorkspaceFile(datasetId,selected,isVisualCadFormat(selected) ? "model" : "drawing");
+        const ref = { ...uploaded, mime_type: selected.type || "application/octet-stream", lastModified: selected.lastModified, sourceKey };
+        const key = `${selected.name}-${selected.size}-${selected.lastModified}`;
+        setUploadedFileStatus(current=>({...current,[key]:"uploaded"}));
+        return ref;
       }));
 
       const savedQuoteIds = Array.from(new Set([
-        ...(activeRemoteQuoteIdsRef.current || []),
-        ...(snapshot.remoteQuoteIds || []),
-        ...quoteIds
+        ...capturedQuoteIds
       ].filter(Boolean)));
       const remoteFiles = [
         ...(snapshot.remoteFiles || []),
-        ...uploadedRefs.filter((item): item is Exclude<typeof item, null> => item !== null)
+        ...uploadedRefs
       ].filter((item, index, values) => values.findIndex((other) => other.id === item.id) === index);
 
       const payload: Record<string, unknown> = {
         view: snapshot.view,
         step: snapshot.step,
+        quotationCategory: snapshot.quotationCategory || "",
         activeBatchId: snapshot.activeBatchId,
         quoteMode: snapshot.quoteMode,
         analysis: snapshot.analysis,
@@ -4963,6 +5251,7 @@ export default function Page() {
         activeSourceKey: snapshot.activeSourceKey || "",
         previewSourceKey: snapshot.previewSourceKey || "",
         quoteIds: savedQuoteIds,
+        archived: snapshot.archived === true,
         remoteFiles,
         sourceFiles: uniqueFiles.map((item) => ({
           sourceKey: fileKey(item), name: item.name, size: item.size, type: item.type, lastModified: item.lastModified
@@ -4971,20 +5260,11 @@ export default function Page() {
           sourceKey: fileKey(item), name: item.name, size: item.size, type: item.type, lastModified: item.lastModified
         })),
         batchItems: (snapshot.batchItems || []).map((item) => ({
-          id: item.id, fileKey: fileKey(item.file), analysis: item.analysis, drawing: item.drawing, rows: item.rows, summary: item.summary
+          id: item.id, fileKey: fileKey(item.file), analysis: item.analysis, drawing: item.drawing, rows: item.rows, summary: item.summary, finalPriceOverride: item.finalPriceOverride, commercialAmountOverrides: item.commercialAmountOverrides
         }))
       };
 
-      await api.saveWorkspaceSession(
-        datasetId,
-        snapshot.datasetName,
-        payload
-      );
-    });
-
-    remoteWorkspaceSaveQueueRef.current.set(datasetId, next);
-    void next.catch((error) => {
-      console.warn("Remote workspace persistence deferred; local IndexedDB snapshot remains available.", error);
+      await api.saveWorkspaceSession(datasetId,snapshot.datasetName,payload);
     });
   };
 
@@ -5078,11 +5358,11 @@ export default function Page() {
                   const {evidence_preview,evidence_pages,evidence_page_count,drawing_locations,geometry_locations,evidence_version,evidence_hash}=evidence;
                   const nextRaw:AIExtraction={...analysis.ai_raw,evidence_preview,evidence_pages,evidence_page_count,drawing_locations,geometry_locations,evidence_version,evidence_hash};
                   const recoveredThickness=Number(evidence.thickness_mm||0);
-                  if(recoveredThickness>0 && !(Number(drawing.thickness_mm||0)>0)) {
+                  if(recoveredThickness>0 && !(Number(drawing.thickness_mm||0)>0) && !analysis.ai_raw?.review_draft_edited && editedReviewHashRef.current !== analysis.file_hash) {
                     nextRaw.thickness_mm=recoveredThickness;nextRaw.thickness_basis=evidence.thickness_basis;
                     nextRaw.dimensions=uniqueDimensionRows([...(nextRaw.dimensions||[]),...(evidence.dimensions||[])]);
                     const normalized=enrichPartSummary({...analysis,preview_image:evidence_preview||analysis.preview_image,drawing:{...drawing,thickness_mm:recoveredThickness},rows,ai_raw:nextRaw});
-                    setAnalysis(normalized);setDrawing(normalized.drawing);setRows(normalized.rows);void api.calculateQuote(normalized.rows).then(setSummary).catch(()=>undefined);
+                    setAnalysis(normalized);setDrawing(normalized.drawing);setRows(normalized.rows);const version=++calculationVersionRef.current;void api.calculateQuote(normalized.rows).then(value=>{if(version===calculationVersionRef.current)setSummary(value);}).catch(()=>undefined);
                   } else {setAnalysis(current=>current?.file_hash===analysis.file_hash?{...current,preview_image:evidence_preview||current.preview_image,ai_raw:{...current.ai_raw,evidence_preview,evidence_pages,evidence_page_count,drawing_locations,geometry_locations,evidence_version,evidence_hash}}:current);}
                 
   };
@@ -5179,6 +5459,7 @@ export default function Page() {
 
     if (target.kind === "workspace") {
       try {
+        await remoteWorkspaceSaveQueueRef.current?.cancel(target.id);
         await deleteWorkspaceDataset(target.id);
         await refreshWorkspaceDatasets();
         setMsg(`${target.label} deleted.`);
@@ -5201,9 +5482,10 @@ export default function Page() {
   };
 
   useEffect(() => {
-    if (step !== 3 || view !== "workflow" || !drawing || !analysis) return;
+    if ((step !== 3 && step !== 4) || view !== "workflow" || !drawing || !analysis) return;
+    setPremiumEstimate(null);
     const timer = window.setTimeout(() => { void refreshPremiumEstimate(); }, 180);
-    return () => window.clearTimeout(timer);
+    return () => {window.clearTimeout(timer);premiumVersionRef.current += 1;};
   }, [step, view, drawing?.drawing_no, drawing?.revision, rows.length, analysis?.extraction_id, refreshPremiumEstimate]);
 
   useEffect(() => {
@@ -5332,7 +5614,7 @@ export default function Page() {
           </div>
         </header>
 
-        <div className="message" aria-live="polite">{msg}</div>
+        <div className="message" aria-live="polite">{msg}{workspaceSyncStates[workspaceDatasetId]?.state === "deferred" && <small role="status"> — Cloud sync pending. {localDraftStates[workspaceDatasetId] === true ? "Draft saved on this device." : localDraftStates[workspaceDatasetId] === false ? "Local draft storage failed; keep this tab open." : "Keep this tab open until the local draft is saved."} Automatic retry is scheduled.</small>}{workspaceSyncStates[workspaceDatasetId]?.state === "failed" && <small role="status"> — Cloud sync rejected. Check permissions or the draft data and reopen the local draft to retry.</small>}{(rateCloudStatus === "cached" || rateCloudStatus === "unavailable") && (view === "rates" || view === "workflow") && <small role="status"> — {rateCloudStatus === "cached" ? "Rate Master uses its last confirmed cached values." : "Cloud Rate Master is unavailable; displayed rates may be estimates."} Verify rates before releasing a quotation.</small>}</div>
 
         {view === "dashboard" && (
           <section>
@@ -5520,7 +5802,7 @@ export default function Page() {
                         <span>!</span>
                         <b>{failure.file.name}</b>
                         <small title={failure.error}>
-                          Analysis failed · retry required
+                          {failure.error}
                         </small>
                       </div>
                     ))}
@@ -5531,7 +5813,7 @@ export default function Page() {
 
             {step === 1 && (
               <section className="panel upload-workspace-panel">
-                <div className="heading upload-workspace-heading"><p className="eyebrow">STEP 1</p><h2>Upload Engineering Drawing</h2><p>Add drawings on the left and review the selected source queue on the right.</p></div>
+                <div className="heading upload-workspace-heading"><p className="eyebrow">STEP 1</p><h2>Upload Engineering Drawing</h2><p>Add drawings on the left and review the selected source queue on the right.</p>{quotationCategory && !drawing && !batchItems.length && <button type="button" className="btn secondary quotation-category-change" disabled={busy} onClick={() => {setQuotationCategory("");setBatchFailures([]);setMsg("Automatic category detection enabled. Your uploaded files are preserved.");}}>Clear saved category filter</button>}</div>
                 <div className="upload-workspace-grid">
                 <label className="upload upload-workspace-drop">
                   <input
@@ -5776,7 +6058,7 @@ export default function Page() {
                   <button
                     className="btn primary"
                     disabled={allSourceFiles.length === 0 || busy}
-                    onClick={analyze}
+                    onClick={() => void analyze()}
                   >
                     {busy
                       ? "Analyzing…"
@@ -5816,7 +6098,7 @@ export default function Page() {
                   <p>{msg || "FastAPI did not return a valid drawing result."}</p>
                 </div>
                 <div className="actions">
-                  <button className="btn primary" onClick={analyze}>Retry Analyze</button>
+                  <button className="btn primary" onClick={() => void analyze()}>Retry Analyze</button>
                   <button className="btn secondary" onClick={() => setStep(1)}>Back to Upload</button>
                 </div>
               </section>
@@ -5824,57 +6106,16 @@ export default function Page() {
 
             {drawing && (
               <section
-                className="panel"
+                className="panel v114-review"
                 style={{ display: step === 2 ? undefined : "none" }}
                 aria-hidden={step === 2 ? undefined : true}
               >
                 <div className="heading row">
-                  <div><p className="eyebrow">STEP 2</p><h2>Drawing Snapshot & Basic Details</h2><p>Confirm the drawing identity and key values. Full engineering details stay in the Excel sheet.</p></div>
-                  <div className="actions compact">
-
-                  </div>
+                  <div><p className="eyebrow">STEP 2</p><h2>Drawing Review{quotationCategory ? ` · ${quotationCategory}` : ""}</h2><p>Confirm the material and stock inputs required for an accurate quotation.</p></div>
+                  <div className="actions compact"><button className="btn secondary" disabled={busy || allSourceFiles.length !== 1} title={allSourceFiles.length !== 1 ? "Return to Upload to reanalyze multiple sources" : "Reanalyze this source and replace the current analysis"} onClick={() => { if (window.confirm("Reanalyze this drawing? Unsaved review edits will be replaced.")) void analyze(true); }}>Reanalyze</button></div>
                 </div>
-                <div className="extraction-status">
-
-                  {analysis?.extraction_warnings?.map((warning, i) => (
-                    <span className="extract-warning" key={i}>⚠ {warning}</span>
-                  ))}
-                </div>
-
-                {(analysis?.engineering_intelligence || analysis?.ai_raw?.engineering_intelligence) && (() => {
-                  const intel = analysis?.engineering_intelligence || analysis?.ai_raw?.engineering_intelligence;
-                  const completeness = intel?.completeness;
-                  return (
-                    <div className="engineering-classification-ribbon">
-                      <div>
-                        <small>DOCUMENT</small>
-                        <b>{intel?.document_type || "Part Drawing"}</b>
-                      </div>
-                      <div>
-                        <small>MANUFACTURING</small>
-                        <b>{intel?.primary_manufacturing_type || "Review Required"}</b>
-                      </div>
-                      <div>
-                        <small>PART FORM</small>
-                        <b>{intel?.part_form || "Unknown"}</b>
-                      </div>
-                      <div>
-                        <small>CLASSIFICATION</small>
-                        <b>{Number(intel?.classification_confidence || 0)}%</b>
-                      </div>
-                      <div className={`release-${String(completeness?.release_state || "REVIEW").toLowerCase()}`}>
-                        <small>ENGINEERING DATA</small>
-                        <b>{Number(completeness?.engineering_data || 0)}%</b>
-                      </div>
-                    </div>
-                  );
-                })()}
-
-                <div className="basic-review-form manufacturing-review-card">
-                    <label><span>Manufacturing category</span><select value={categoryOf(analysis?.ai_raw)} onChange={(e) => setAnalysis(current => current ? {...current, ai_raw: {...(current.ai_raw || {}), manufacturing_category: e.target.value}} : current)}>{categories.map(item => <option key={item}>{item}</option>)}</select></label>
-                    <label><span>Quotation scope</span><select value={analysis?.ai_raw?.quotation_scope || scopes[0]} onChange={(e) => setAnalysis(current => current ? {...current, ai_raw: {...(current.ai_raw || {}), quotation_scope: e.target.value}} : current)}>{scopes.map(item => <option key={item}>{item}</option>)}</select></label>
-                </div>
-
+                {analysis?.file_hash && settings?.auto_dataset_capture !== false && candidateStates[analysis.file_hash] && <p className="muted" role="status">Dataset capture: {candidateStates[analysis.file_hash] === "synced" ? "saved as unverified candidate" : candidateStates[analysis.file_hash]}{candidateErrors[analysis.file_hash] ? ` — ${candidateErrors[analysis.file_hash]}` : ""}</p>}
+                {analysis?.learning_source === "reviewed_memory" && <div className="mi-status" role="status">Previously reviewed exact drawing found. Verify saved values; material rates are recalculated on Save Review.</div>}
                 <div className="review aligned-drawing-review">
                   <div className="paperbox">
                     <div className="drawing-snapshot">
@@ -5924,25 +6165,38 @@ export default function Page() {
                     </div>
                   </div>
 
-                  <div className="basic-review-form">
-                    <label><span>Customer / Project Name</span><input value={customer} placeholder="Enter customer or project name" onChange={(e)=>setCustomer(e.target.value)}/></label>
-                    <label><span>Drawing No.</span><input value={drawing.drawing_no} onChange={(e) => setDrawing({ ...drawing, drawing_no: e.target.value })}/></label>
-                    <label><span>Revision</span><input value={drawing.revision} onChange={(e) => setDrawing({ ...drawing, revision: e.target.value })}/></label>
-                    <label><span>Description</span><input value={drawing.description} onChange={(e) => setDrawing({ ...drawing, description: e.target.value })}/></label>
-                    <label><span>Material</span><input value={drawing.material} onChange={(e) => setDrawing({ ...drawing, material: e.target.value })}/></label>
-                    <label><span>Thickness</span><div className="value-with-unit"><input type="number" step=".1" value={drawing.thickness_mm || ""} onChange={(e) => setDrawing({ ...drawing, thickness_mm: +e.target.value || 0 })}/><em>mm</em></div></label>
-                    <label><span>Weight</span><div className="value-with-unit"><input type="number" step=".001" value={drawing.weight_kg || ""} onChange={(e) => setDrawing({ ...drawing, weight_kg: +e.target.value || 0 })}/><em>kg</em></div></label>
-                    <label><span>Product Qty</span><input type="number" min="1" value={drawing.quantity} onChange={(e) => setDrawing({ ...drawing, quantity: +e.target.value })}/></label>
-
-                    <div className="analysis-one-line">
-                      <span>Analyzed</span>
-                      <b title={compactAnalysisLine(analysis?.ai_raw)}>
-                        {compactAnalysisLine(analysis?.ai_raw)}
-                      </b>
-                    </div>
+                  <div className="v129-review-cards">
+                    <section className="basic-review-form v115-simple-form v129-review-card" aria-label="Drawing information">
+                    <h3>01 · Drawing information</h3>
+                    {quotationCategory && categoryNeedsConfirmation(quotationCategory, categoryOf(analysis?.ai_raw)) && <p className="quotation-category-warning" role="alert">Drawing type differs from the saved quotation category ({quotationCategory}). Verify the drawing before continuing. <button type="button" className="btn secondary" onClick={()=>setQuotationCategory("")}>Clear saved category filter</button></p>}
+                    <label><span>Drawing type{reviewFieldStatus(reviewedEngineeringData,"manufacturing_category",categoryOf(analysis?.ai_raw)) && <small className="review-field-source">{reviewFieldStatus(reviewedEngineeringData,"manufacturing_category",categoryOf(analysis?.ai_raw))}</small>}</span><select aria-label="Drawing type / manufacturing category" value={categoryOf(analysis?.ai_raw)} disabled={busy} onChange={(e) => {if(validQuotationCategory(e.target.value) && e.target.value!==categoryOf(analysis?.ai_raw))setPendingCategory(e.target.value);}}>{categories.map(item => <option key={item} value={item} disabled={item === "Review Required"}>{item === "Review Required" ? "--- · Select drawing type" : item}</option>)}</select></label>
+                    {reviewedEngineeringData?.category_reanalysis && reviewedEngineeringData.category_detected_before_reanalysis && reviewedEngineeringData.category_detected_before_reanalysis !== reviewedEngineeringData.category_reanalysis && reviewedEngineeringData.category_detected_before_reanalysis !== "Review Required" && <p className="v129-basis-note" role="status">Source classification: {reviewedEngineeringData.category_detected_before_reanalysis}. Verify the selected category and stock geometry before quoting.</p>}
+                    <label><span>Quotation scope</span><select value={analysis?.ai_raw?.quotation_scope || scopes[0]} onChange={(e) => applyReviewEdit(drawing, {...(reviewedEngineeringData || {}), quotation_scope: e.target.value})}>{scopes.map(item => <option key={item}>{item}</option>)}</select></label>
+                    <label><span>Customer / Project Name</span><input value={customer} placeholder="Not available — enter value" onChange={(e)=>applyReviewEdit(drawing, reviewedEngineeringData || {}, e.target.value)}/></label>
+                    <label><span>Drawing No.{reviewFieldStatus(reviewedEngineeringData,"drawing_no",reviewText(drawing.drawing_no)) && <small className="review-field-source">{reviewFieldStatus(reviewedEngineeringData,"drawing_no",reviewText(drawing.drawing_no))}</small>}</span><input value={reviewText(drawing.drawing_no)} placeholder="Not available — enter value" onChange={(e) => changeReviewField("drawing_no", e.target.value)}/></label>
+                    <label><span>Revision{reviewFieldStatus(reviewedEngineeringData,"revision",reviewText(drawing.revision)) && <small className="review-field-source">{reviewFieldStatus(reviewedEngineeringData,"revision",reviewText(drawing.revision))}</small>}</span><input value={reviewText(drawing.revision)} placeholder="Not available — enter value" onChange={(e) => changeReviewField("revision", e.target.value)}/></label>
+                    </section>
+                    <section className="basic-review-form v115-simple-form v129-review-card" aria-label="Material and costing inputs">
+                    <h3>02 · Material &amp; costing inputs</h3>
+                    <label><span>Material{reviewFieldStatus(reviewedEngineeringData,"material",reviewText(drawing.material)) && <small className="review-field-source">{reviewFieldStatus(reviewedEngineeringData,"material",reviewText(drawing.material))}</small>}</span><input value={reviewText(drawing.material)} placeholder="Not available — enter value" onChange={(e) => changeReviewField("material", e.target.value)}/></label>
+                    {reviewNeedsThickness(categoryOf(analysis?.ai_raw), analysis?.ai_raw?.quotation_scope || scopes[0]) && <label><span>Thickness{reviewFieldStatus(reviewedEngineeringData,"thickness_mm",reviewPositive(simpleReviewThickness(reviewedEngineeringData||{},drawing,categoryOf(reviewedEngineeringData)))) && <small className="review-field-source" title={reviewedEngineeringData?.stock_role_measurements?.thickness_mm?.basis}>{reviewFieldStatus(reviewedEngineeringData,"thickness_mm",reviewPositive(simpleReviewThickness(reviewedEngineeringData||{},drawing,categoryOf(reviewedEngineeringData))))}</small>}</span><div className="value-with-unit"><input type="number" step="any" min="0" placeholder="Not available — enter value" value={reviewPositive(simpleReviewThickness(reviewedEngineeringData||{},drawing,categoryOf(reviewedEngineeringData)))} onChange={(e) => {if(e.currentTarget.validity.valid)changeReviewField("thickness_mm", Number(reviewPositive(e.currentTarget.value)) || 0);}}/><em>mm</em></div></label>}
+                    <label><span>Product Qty{reviewFieldStatus(reviewedEngineeringData,"quantity",drawing.quantity) && <small className="review-field-source">{reviewFieldStatus(reviewedEngineeringData,"quantity",drawing.quantity)}</small>}</span><input type="number" min="1" placeholder="Not available — enter value" value={drawing.quantity || ""} onChange={(e) => {if(e.currentTarget.validity.valid && Number.isSafeInteger(+e.target.value) && +e.target.value>0)changeReviewField("quantity", +e.target.value);}}/></label>
+                    {(() => {
+                      const raw=reviewedEngineeringData||{};
+                      const category=categoryOf(raw);
+                      const weight=reviewWeights(raw,drawing,category);
+                      const fmt=(n:number)=>n>0?String(Number(n.toPrecision(7))):'---';
+                      return <>
+                        {weight.source==='Manual'&&(weight.printed||weight.visual)>0&&<label><span>Drawing-stated weight (kg/pc)</span><output className="v129-review-value">{fmt(weight.printed || weight.visual)}</output></label>}
+                        <label><span>Weight (kg/pc)<small className="review-field-source">{weight.source}</small></span><input type="number" min="0" step="any" placeholder="Not available — enter value" value={weight.effective||''} onChange={e=>{if(e.currentTarget.validity.valid)changeReviewField("weight_kg",Number(reviewPositive(e.currentTarget.value))||0);}}/></label>
+                        {weight.conflict&&<p className="v129-basis-note" role="alert">Weight sources disagree. Verify the drawing before quotation approval.</p>}
+                        {!weight.printed&&!weight.visual&&weight.predictionBasis&&<p className="v129-basis-note">{weight.predictionBasis}.</p>}
+                      </>;
+                    })()}
+                    {step === 2 && <ManufacturingReview key={`manufacturing-review-${analysis?.file_hash ?? "pending"}`} data={reviewedEngineeringData} drawing={drawing} multipleMaterials={rows.filter(r=>r.category==='MATERIAL').length>1} onChange={next => applyReviewEdit(drawing, next)}/>}
+                    </section>
                   </div>
                 </div>
-                {step === 2 && <DrawingEvidenceDisclosure key={analysis?.file_hash} data={reviewedEngineeringData} source={drawingPreviewSource} previewUrl={currentPreviewUrl} fallbackImage={analysis?.preview_image} sourceHash={analysis?.file_hash} onEvidenceRecovered={applyRecoveredEvidence}/>}
                 <div className="review-bottom-actions"><button className="btn primary" disabled={busy} onClick={saveReview}>Save Review & Continue</button></div>
               </section>
             )}
@@ -5957,7 +6211,7 @@ export default function Page() {
                     <button className="btn secondary" onClick={() => void api.exportExcel(drawing, rows, liveCostSummary, customer, reviewedEngineeringData, bomReports.find(report=>report.file_hash===analysis?.file_hash)?.items || []).catch(error=>setMsg(error instanceof Error ? error.message : "Excel export failed"))}>Export Excel</button>
                     <button
                       className="btn primary"
-                      disabled={batchFailures.length > 0}
+                      disabled={batchFailures.length > 0 || missingCostRateRows.length > 0}
                       onClick={() => {
                         if (!analysis || !drawing) return;
                         setCostSheetSaveState("saving");
@@ -5980,12 +6234,13 @@ export default function Page() {
                         }).catch((error) => {
                           setCostSheetSaveState("deferred");
                           setMsg(error instanceof Error ? `Cost Sheet save warning: ${error.message}` : "Cost Sheet save needs retry.");
-                        }).finally(() => goWorkflowStep(4));
+                        });
+                        goWorkflowStep(4);
                       }}
                       title={
                         batchFailures.length > 0
                           ? "Retry failed drawings before preparing quotation"
-                          : "Prepare quotation"
+                          : missingCostRateRows.length > 0 ? "Complete unresolved cost inputs before preparing quotation" : "Prepare quotation"
                       }
                     >
                       Continue
@@ -6003,15 +6258,16 @@ export default function Page() {
                 <div className="cost-input-overview" aria-label="Reviewed costing inputs">
                   <div><span>Drawing No.</span><b>{drawing.drawing_no || "—"}</b></div>
                   <div><span>Material</span><b>{drawing.material || "—"}</b></div>
-                  <div><span>Thickness</span><b>{Number(drawing.thickness_mm || 0) > 0 ? `${Number(drawing.thickness_mm).toFixed(3)} mm` : "Confirm thickness"}</b></div>
+                  {["Sheet Metal","Plate Fabrication","Piping","Pressure Vessel & Tank","Structural Fabrication"].includes(categoryOf(reviewedEngineeringData)) && <div><span>Thickness</span><b>{Number(drawing.thickness_mm || 0) > 0 ? `${Number(drawing.thickness_mm).toFixed(3)} mm` : "Confirm thickness"}</b></div>}
                   <div><span>Weight / Piece</span><b>{Number(drawing.weight_kg || 0) > 0 ? `${Number(drawing.weight_kg).toFixed(3)} kg` : "—"}</b></div>
-                  <div className="cost-input-edit"><span>Weight Allowance (kg)</span><input type="number" min="0" step="0.1" value={analysis?.ai_raw?.weight_prediction?.allowance_kg ?? 1} onChange={(e) => void updateWeightAllowance(e.target.value)}/></div>
+                  {!rows.some(row=>row.id==="reviewed-raw-material"||row.stockUnitWeightKg) && <div className="cost-input-edit"><span>Weight Allowance (kg)</span><input type="number" min="0" step="0.1" value={analysis?.ai_raw?.weight_prediction?.allowance_kg ?? 1} onChange={(e) => void updateWeightAllowance(e.target.value)}/></div>}
+                  <div><span>Costing weight (total)</span><b>{costingWeightKg > 0 ? `${costingWeightKg.toFixed(3)} kg` : "—"}</b></div>
                   <div><span>Product Qty</span><b>{drawing.quantity || 1}</b></div>
-                  <div><span>Primary Process</span><b>{reviewedEngineeringData?.engineering_intelligence?.primary_manufacturing_type || reviewedEngineeringData?.primary_manufacturing_type || "—"}</b></div>
+                  <div><span>Primary Process</span><b>{categoryOf(reviewedEngineeringData)}</b></div>
                 </div>
 
-                <DrawingEvidence key={analysis?.file_hash} data={reviewedEngineeringData} source={drawingPreviewSource} previewUrl={currentPreviewUrl} fallbackImage={analysis?.preview_image} sourceHash={analysis?.file_hash} onEvidenceRecovered={applyRecoveredEvidence}/>
-                <EngineeringDetails data={reviewedEngineeringData} onChange={updateEngineeringData}/>
+                {rows.filter(row=>row.stockCapacity&&row.stockOrderQty).map(row=>{const capacity=row.stockCapacity!, order=row.stockOrderQty!, units=Math.ceil(order/capacity);return <div key={row.id} className="cost-input-overview" aria-label="Stock material allocation"><div><span>Stock material</span><b>{row.item}</b></div><div><span>Pieces / stock</span><b>{capacity}</b></div><div><span>Stock rate</span><b>{money(row.rate)} / {row.unit}</b></div><div><span>Allocated material cost</span><b>{money(row.cost)}</b></div><div><span>Stock to purchase</span><b>{units} · {money(units*row.rate)}</b></div><div><span>Basis</span><b>{row.rateSource.includes("reviewed weight × sheet price") || (row.unit === "sheet" && row.drawingQty.includes("kg/pc")) ? "Reviewed weight × sheet price / sheet weight · 3 mm fit gap" : "3 mm gap · reusable offcuts assumed"}</b></div></div>;})}
+                <EngineeringDetails data={reviewedEngineeringData} drawing={drawing} onChange={applyCostSheetEngineeringEdit}/>
 
                 <div className="charge-cards clean-charge-cards">
                   <div><span>Material</span><b>{money(chargeTotals.material)}</b></div>
@@ -6023,21 +6279,13 @@ export default function Page() {
                 {missingCostRateRows.length > 0 && (
                   <div className="cost-attention-panel" role="status">
                     <div className="cost-attention-title">
-                      <div><span>ATTENTION</span><b>{missingCostRateRows.length} missing rate{missingCostRateRows.length === 1 ? "" : "s"}</b></div>
-                      <small>Enter the rate in the Cost Sheet or open Rate Master.</small>
-                    </div>
-                    <div className="cost-attention-list">
-                      {missingCostRateRows.slice(0, 6).map((row) => (
-                        <div key={row.id}>
-                          <span title={row.item}>{row.item || "Unnamed cost row"}</span>
-                          <button type="button" onClick={() => goToRateMasterForRow(row)}>Go</button>
-                        </div>
-                      ))}
+                      <div><span>ATTENTION</span><b>{missingCostRateRows.length} unresolved cost input{missingCostRateRows.length === 1 ? "" : "s"}</b></div>
+                      <small>Complete missing material weight, operation quantities and supplier/process rates in the editable cost table.</small>
                     </div>
                   </div>
                 )}
 
-                <div className="cost-grid-shell">
+                <div className="cost-grid-shell" aria-label="Raw material, manufacturing and purchased component costs">
                   <div className="cost-grid-title">
                     <div><span>COSTING</span><b>Rate Master Cost Rows</b></div>
                     <div className="cost-grid-actions">
@@ -6050,12 +6298,13 @@ export default function Page() {
                   <AgGridReact<CostRow>
                     rowData={rows}
                     columnDefs={columns}
-                    onCellValueChanged={onCostCellChanged}
+                    readOnlyEdit={true} onCellEditRequest={onCostCellChanged} stopEditingWhenCellsLoseFocus={true}
                     getRowId={(p) => p.data.id}
                     defaultColDef={{ sortable: true, resizable: true }}
                   />
                 </div></div>
                 <SummaryView
+                  weightPerPiece={drawing.weight_kg}
                   summary={liveCostSummary}
                   commercialAmountOverrides={commercialAmountOverrides}
                   finalPriceOverride={finalPriceOverride}
@@ -6220,10 +6469,10 @@ export default function Page() {
                     <button className="btn secondary" onClick={() => setStep(3)}>
                       Back to Edit
                     </button>
-                    <button className="btn secondary" onClick={() => saveQuotation("Draft")}>
+                    <button className="btn secondary" onClick={() => void saveQuotation("Draft").catch(e=>setMsg(e instanceof Error?e.message:"Save failed"))}>
                       Save Draft
                     </button>
-                    <button className="btn primary" onClick={generateQuotation}>
+                    <button className="btn primary" onClick={() => void generateQuotation().catch(e=>setMsg(e instanceof Error?e.message:"Quotation generation failed"))}>
                       {batchItems.length > 1
                         ? quoteMode === "merge"
                           ? "Generate Merged PDF"
@@ -6233,7 +6482,6 @@ export default function Page() {
                   </div>
                 </div>
 
-                <DrawingEvidenceDisclosure key={analysis?.file_hash} data={reviewedEngineeringData} source={drawingPreviewSource} previewUrl={currentPreviewUrl} fallbackImage={analysis?.preview_image} sourceHash={analysis?.file_hash}/>
 
                 {premiumEstimate && (
                   <div className="premium-release-bar">
@@ -6306,8 +6554,10 @@ export default function Page() {
                               <th>Drawing No.</th>
                               <th>Rev</th>
                               <th>Description</th>
+                              <th>Material</th>
                               <th>Thickness</th>
-                              <th>Weight</th>
+                              <th>Weight / pc</th>
+                              <th>Total net weight</th>
                               <th>Qty</th>
                               <th>Unit Price</th>
                               <th>Total</th>
@@ -6330,11 +6580,13 @@ export default function Page() {
                                   }
                                 >
                                   <td>{index + 1}</td>
-                                  <td><b>{item.drawing.drawing_no}</b></td>
+                                  <td><button type="button" className="mini" onClick={() => {const target=batchItemsRef.current[index];if(target && target.id !== activeBatchId)selectBatchDrawing(target.id);}} title="Select drawing to edit its cost rows">{item.drawing.drawing_no}</button></td>
                                   <td>{item.drawing.revision}</td>
                                   <td>{item.drawing.description}</td>
+                                  <td>{item.drawing.material || "Review required"}</td>
                                   <td>{Number(item.drawing.thickness_mm || 0) > 0 ? `${Number(item.drawing.thickness_mm).toFixed(3)} mm` : "—"}</td>
                                   <td>{Number(item.drawing.weight_kg || 0) > 0 ? `${Number(item.drawing.weight_kg).toFixed(3)} kg` : "—"}</td>
+                                  <td>{Number(item.drawing.weight_kg)>0?`${(Number(item.drawing.weight_kg)*qty).toFixed(3)} kg`:"Input required"}</td>
                                   <td>{qty}</td>
                                   <td>{money(unitPrice)}</td>
                                   <td><b>{money(total)}</b></td>
@@ -6345,9 +6597,10 @@ export default function Page() {
 
                           <tfoot>
                             <tr>
-                              <td colSpan={8}>
+                              <td colSpan={7}>
                                 {quoteMode === "merge" ? "Grand Total" : "Combined Reference Total"}
                               </td>
+                              <td><b>{currentBatchPayload().every(item=>item.drawing.weight_kg>0)?`${currentBatchPayload().reduce((sum,item)=>sum+item.drawing.weight_kg*Math.max(1,item.drawing.quantity),0).toFixed(3)} kg`:"Incomplete"}</b></td><td colSpan={2}></td>
                               <td>
                                 <b>
                                   {money(
@@ -6363,7 +6616,15 @@ export default function Page() {
                         </table>
                       </div>
 
-                      {quoteMode === "separate" && (
+                      <div className="quote-info"><label>Drawing weight / piece (kg)<input type="number" min="0" step="any" value={drawing.weight_kg||""} placeholder="Enter weight" onChange={e=>{if(e.currentTarget.validity.valid)changeReviewField("weight_kg",Number(e.target.value)||0);}}/></label><div><small>Total net weight</small><b>{drawing.weight_kg>0?`${(drawing.weight_kg*drawing.quantity).toFixed(3)} kg`:"Input required"}</b></div><label>Material<input key={`${activeBatchId}:${drawing.material}`} defaultValue={drawing.material} disabled={rows.filter(r=>r.category==="MATERIAL").length>1} list="quotation-material-grades" placeholder="Enter material grade" onBlur={e=>{const value=e.currentTarget.value.trim();if(value && value!==drawing.material)editQuotationMaterial(value);else if(!value)e.currentTarget.value=drawing.material;}} onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur();}}/><datalist id="quotation-material-grades">{rates.filter(r=>r.active&&r.category==="MATERIAL"&&r.unit.toLowerCase()==="kg").map(r=><option key={r.id} value={rateChoiceLabel(r)}/>)}</datalist></label></div>
+                      <div className="cost-grid-shell quotation-cost-editor">
+                      <div className="cost-grid-title"><div><span>COST INPUTS · {drawing.drawing_no}</span><b>Editable Cost Rows</b></div><small>Select a drawing above. Edit Amount only when needed; the existing rate determines Cost Qty.</small></div>
+                      <div className="ag-theme-quartz grid neat-grid">
+                        <AgGridReact<CostRow> rowData={rows} columnDefs={columns} readOnlyEdit={true} onCellEditRequest={onCostCellChanged} stopEditingWhenCellsLoseFocus={true} getRowId={(p) => p.data.id} defaultColDef={{ sortable: true, resizable: true }} />
+                      </div>
+                    </div>
+                    <SummaryView weightPerPiece={drawing.weight_kg} summary={liveCostSummary} commercialAmountOverrides={commercialAmountOverrides} finalPriceOverride={finalPriceOverride} onChange={updateCommercial} onPercentChange={updateCommercialPercent} />
+                    {quoteMode === "separate" && (
                         <p className="quote-mode-note">
                           Download creates one ZIP containing one quotation PDF for each drawing.
                         </p>
@@ -6392,19 +6653,22 @@ export default function Page() {
                           onChange={(e) => setCustomer(e.target.value)}
                         />
                       </label>
-                      <div><small>Material</small><b>{drawing.material}</b></div>
+                      <label>Material<input key={`${activeBatchId}:${drawing.material}`} defaultValue={drawing.material} disabled={rows.filter(r=>r.category==="MATERIAL").length>1} list="quotation-material-grades" placeholder="Enter material grade" onBlur={e=>{const value=e.currentTarget.value.trim();if(value && value!==drawing.material)editQuotationMaterial(value);else if(!value)e.currentTarget.value=drawing.material;}} onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur();}}/><datalist id="quotation-material-grades">{rates.filter(r=>r.active&&r.category==="MATERIAL"&&r.unit.toLowerCase()==="kg").map(r=><option key={r.id} value={rateChoiceLabel(r)}/>)}</datalist></label>
                       <div><small>Thickness</small><b>{Number(drawing.thickness_mm || 0) > 0 ? `${Number(drawing.thickness_mm).toFixed(3)} mm` : "—"}</b></div>
-                      <div><small>Weight</small><b>{Number(drawing.weight_kg || 0) > 0 ? `${Number(drawing.weight_kg).toFixed(3)} kg` : "—"}</b></div>
+                      <label>Drawing weight / piece (kg)<input type="number" min="0" step="any" value={drawing.weight_kg||""} placeholder="Enter weight" onChange={e=>{if(e.currentTarget.validity.valid)changeReviewField("weight_kg",Number(e.target.value)||0);}}/></label>
+                      <div><small>Total net weight</small><b>{drawing.weight_kg>0?`${(drawing.weight_kg*drawing.quantity).toFixed(3)} kg`:"Input required"}</b></div>
+                      <div><small>Costing weight (total)</small><b>{costingWeightKg > 0 ? `${costingWeightKg.toFixed(3)} kg` : "—"}</b></div>
                       <div><small>Quantity</small><b>{drawing.quantity}</b></div>
                     </div>
 
                     <div className="cost-grid-shell quotation-cost-editor">
-                      <div className="cost-grid-title"><div><span>COST INPUTS</span><b>Editable Cost Rows</b></div><small>Entering a missing rate automatically updates Rate Master</small></div>
+                      <div className="cost-grid-title"><div><span>COST INPUTS</span><b>Editable Cost Rows</b></div><small>Edit Amount to calculate Cost Qty using the existing rate. kg rows calculate costing weight.</small></div>
                       <div className="ag-theme-quartz grid neat-grid">
-                        <AgGridReact<CostRow> rowData={rows} columnDefs={columns} onCellValueChanged={onCostCellChanged} getRowId={(p) => p.data.id} defaultColDef={{ sortable: true, resizable: true }} />
+                        <AgGridReact<CostRow> rowData={rows} columnDefs={columns} readOnlyEdit={true} onCellEditRequest={onCostCellChanged} stopEditingWhenCellsLoseFocus={true} getRowId={(p) => p.data.id} defaultColDef={{ sortable: true, resizable: true }} />
                       </div>
                     </div>
                     <SummaryView
+                      weightPerPiece={drawing.weight_kg}
                       summary={liveCostSummary}
                       commercialAmountOverrides={commercialAmountOverrides}
                       finalPriceOverride={finalPriceOverride}
@@ -6423,13 +6687,19 @@ export default function Page() {
             <div className="heading">
               <p className="eyebrow">HISTORY</p>
               <h2>Quotation History</h2>
-              <p>Downloaded and manually saved quotations with date/time, rename and delete controls.</p>
+              <p>Saved, ended and downloaded quotations with date/time, continue, rename and delete controls.</p>
             </div>
+            {historyStatus !== "live" && <div className="message" role="status">
+              {historyStatus === "loading" ? "Loading cloud quotation history…" : historyStatus === "deferred" ? "Cloud history is temporarily unavailable. Showing locally available records only; this is not a complete cloud history." : "Could not refresh cloud history. Showing locally available records only."}
+              {historyStatus !== "loading" && <button type="button" className="btn secondary" onClick={() => void refreshQuotes()}>Retry refresh</button>}
+            </div>}
             <Recent
               quotes={quotes}
               onRename={renameSavedQuote}
               onEdit={editSavedQuote}
               onDelete={deleteSavedQuote}
+              onBulkDelete={items => { if (!historyDeleteLock.current && !endingProcessRef.current) setDeleteQuoteTarget(items); }}
+              deleting={historyDeleting}
             />
           </section>
         )}
@@ -6443,7 +6713,7 @@ export default function Page() {
                 <button className="btn secondary" disabled={busy} onClick={() => void restoreStarterRates()}>
                   Restore Starter Defaults
                 </button>
-                <button className="btn primary" onClick={() => { setDraftRate(blankRate()); setCustomGrade(""); setCustomRateField(null); setCustomRateValue(""); setShowAddRate(true); }}>+ Add Rate</button>
+                <button className="btn primary" hidden={rateTab === "SHEETS"} onClick={() => { setDraftRate(blankRate()); setCustomGrade(""); setCustomRateField(null); setCustomRateValue(""); setShowAddRate(true); }}>+ Add Rate</button>
               </div>
             </div>
 
@@ -6457,8 +6727,8 @@ export default function Page() {
 
             <div className="rate-toolbar">
               <div className="tabs">
-                {(["MATERIAL", "PROCESS", "LABOUR", "COMMERCIAL", "OTHER", "ALL"] as RateTab[]).map((tab) => (
-                  <button key={tab} className={rateTab === tab ? "active" : ""} onClick={() => setRateTab(tab)}>{tab === "MATERIAL" ? "Materials" : tab === "PROCESS" ? "Processes" : tab === "LABOUR" ? "Labour" : tab === "COMMERCIAL" ? "Commercial" : tab === "OTHER" ? "Other" : "All"}</button>
+                {(["MATERIAL", "SHEETS", "STOCK", "PROCESS", "LABOUR", "COMMERCIAL", "OTHER", "ALL"] as RateTab[]).map((tab) => (
+                  <button key={tab} className={rateTab === tab ? "active" : ""} onClick={() => setRateTab(tab)}>{tab === "SHEETS" ? "Sheets" : tab === "STOCK" ? "Bar & Tube Stock" : tab === "MATERIAL" ? "Materials" : tab === "PROCESS" ? "Processes" : tab === "LABOUR" ? "Labour" : tab === "COMMERCIAL" ? "Commercial" : tab === "OTHER" ? "Other" : "All"}</button>
                 ))}
               </div>
               <input className="search" type="search" aria-label="Search rate masters" placeholder="Search material, grade or process..." value={rateSearch} onChange={(e) => setRateSearch(e.target.value)}/>
@@ -6470,7 +6740,7 @@ export default function Page() {
               <b>Higher score = rate is more important/volatile and should be checked more carefully before quotation release.</b>
             </div>
 
-            {showAddRate && (
+            {showAddRate && rateTab !== "SHEETS" && (
               <div className="add-rate-card">
                 <div className="add-rate-title">
                   <div>
@@ -6708,13 +6978,14 @@ export default function Page() {
               </div>
             )}
 
+            {rateTab === "SHEETS" ? <SheetRateMaster rates={filteredRates} onSaved={async saved=>{const next=rates.some(r=>r.id===saved.id)?rates.map(r=>r.id===saved.id?saved:r):[...rates,saved];setRates(next);await reflectRateMasterInSheet(next);}} onDeleted={id=>setRates(current=>current.filter(r=>r.id!==id))}/> : (
             <div className="rate-table-wrap">
               <table className="rate-table">
                 <thead>
                   <tr>
                     <th>Category</th>
                     <th>Material / Process / Labour</th>
-                    <th>Grade</th>
+                    {showRateGrade && <th>Grade</th>}
                     <th>Unit</th>
                     <th>Rate</th>
                     <th>Critical Score</th>
@@ -6776,7 +7047,7 @@ export default function Page() {
                           </select>
                         </td>
 
-                        <td>
+                        {showRateGrade && <td>
                           {rate.category === "MATERIAL" ? (
                             <select
                               className="rate-select"
@@ -6790,7 +7061,7 @@ export default function Page() {
                           ) : (
                             <span className="rate-na">—</span>
                           )}
-                        </td>
+                        </td>}
 
                         <td>
                           <select
@@ -6871,11 +7142,12 @@ export default function Page() {
                     );
                   })}
                   {!filteredRates.length && (
-                    <tr><td colSpan={9} className="empty-cell">No matching rates.</td></tr>
+                    <tr><td colSpan={showRateGrade ? 9 : 8} className="empty-cell">No matching rates.</td></tr>
                   )}
                 </tbody>
               </table>
             </div>
+            )}
             <p className="rate-footnote">Starter prices are placeholders for configuration. Replace them with your approved company/supplier rates before using quotations commercially.</p>
           </section>
         )}
@@ -7517,9 +7789,9 @@ export default function Page() {
               <div>
                 <p className="eyebrow">CURATED LEARNING</p>
                 <h2>Training Dataset</h2>
-                <p>Only drawings explicitly approved with “Send to Training” after quotation download are stored as training samples.</p>
+                <p>Analyzed drawings and subsequent review edits are automatically collected as unverified candidates. Only explicitly approved samples enter the curated training export.</p>
               </div>
-              <button className="btn secondary" onClick={() => api.exportDataset()}>Export Training Dataset ZIP</button>
+              <div><button className="btn secondary" onClick={() => void api.exportDrawingCandidates().catch(error=>setMsg(error instanceof Error?error.message:"Candidate export failed."))}>Export Automatic Candidates ZIP</button> <button className="btn secondary" onClick={() => api.exportDataset()}>Export Training Dataset ZIP</button></div>
             </div>
             <div className="cards four">
               <article><small>Workspace Datasets</small><b>{workspaceDatasets.length}</b><span>Auto-saved quotation folders</span></article>
@@ -7527,6 +7799,11 @@ export default function Page() {
               <article><small>Training Samples</small><b>{stats?.training_samples ?? 0}</b><span>Approved drawings only</span></article>
               <article><small>Dataset Version</small><b>v{stats?.dataset_version ?? 1}</b><span>Curated training set</span></article>
             </div>
+
+            <div className="notice" role="status">Automatic capture: {settings?.auto_dataset_capture===false?"Disabled":`${Object.values(candidateStates).filter(s=>s==="synced").length} synchronized in this session · ${Object.values(candidateStates).filter(s=>s==="pending"||s==="syncing"||s==="deferred").length} pending · ${Object.values(candidateStates).filter(s=>s==="failed").length} failed`}.</div>
+            <ManufacturingLearning/>
+            {drawing && reviewedEngineeringData && file && <section className="mi-review"><details><summary>Confirm current reviewed drawing for learning</summary><div className="mi-fields">{Object.entries({drawing_no:drawing.drawing_no,revision:drawing.revision,description:drawing.description,material:drawing.material,quantity:drawing.quantity,thickness_mm:drawing.thickness_mm,weight_kg:drawing.weight_kg,...Object.fromEntries((stockFields[categoryOf(reviewedEngineeringData)]||[]).map(([key])=>[key,stockValue(reviewedEngineeringData,key)])),raw_weight_kg:stockValue(reviewedEngineeringData,'raw_weight_kg')}).filter(([,v])=>String(v??'').trim()&&Number(v)!==0).map(([key,value])=><label className="mi-check" key={key}><input type="checkbox" checked={reviewedEngineeringData.review_confirmations?.[key]===String(value)} onChange={e=>setAnalysis(current=>current?{...current,ai_raw:{...current.ai_raw,manufacturing_review_fields:{...current.ai_raw?.manufacturing_review_fields,...((stockFields[categoryOf(reviewedEngineeringData)]||[]).some(([k])=>k===key)||key==='raw_weight_kg'?{[key]:String(value)}:{})},review_confirmations:{...current.ai_raw?.review_confirmations,[key]:e.target.checked?String(value):''}}}:current)}/>{key.replace(/_/g,' ')}: {String(value)}</label>)}</div><ReviewLearningApproval key={`learning-approval-${analysis?.file_hash ?? "pending"}`} data={reviewedEngineeringData} drawing={drawing} file={file} sourceHash={analysis?.file_hash}/></details></section>}
+
 
             <div className="workspace-dataset-panel">
               <div className="heading row workspace-dataset-heading">
@@ -7571,7 +7848,7 @@ export default function Page() {
             <div className="notice">
               <b>{stats?.batch_ready ? "Training batch is ready." : "Collecting approved training samples."}</b>
               <span>Approved since current version: {stats?.new_training_since_version ?? 0} / {stats?.training_batch_threshold ?? 25}</span>
-              <span>Workspace Dataset Folders auto-save active work. Curated Training Samples are still added only when you explicitly choose “Send to Training”.</span>
+              <span>Automatic candidates are separate from approved training targets. Confirm engineering values before promoting examples; predictions are not ground truth. Reopen a locally saved workspace to retry capture after restarting the app.</span>
             </div>
           </section>
         )}
@@ -7584,7 +7861,20 @@ export default function Page() {
             save={() => void saveAppSettings()}
           />
         )}
+        {view === "settings" && <><IntegrationChecks/>{analysis && <ExtractionStatus analysis={analysis}/>}</>}
       </section>
+
+      {pendingCategory && (
+        <div className="training-modal-backdrop" role="presentation" onMouseDown={() => {if(!busy)setPendingCategory("");}}>
+          <div className="training-modal" role="dialog" aria-modal="true" aria-labelledby="category-reanalysis-title" onMouseDown={event=>event.stopPropagation()} onKeyDown={event=>{if(event.key==="Escape"&&!busy)setPendingCategory("");if(event.key==="Tab"){const buttons=Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));if(!buttons.length){event.preventDefault();return;}if(event.shiftKey&&document.activeElement===buttons[0]){event.preventDefault();buttons[buttons.length-1].focus();}else if(!event.shiftKey&&document.activeElement===buttons[buttons.length-1]){event.preventDefault();buttons[0].focus();}}}}>
+            <div className="training-modal-icon">↻</div>
+            <div><p className="eyebrow">DRAWING REVIEW</p><h3 id="category-reanalysis-title">Reanalyze as {pendingCategory}?</h3>
+            <p>Change from {categoryOf(analysis?.ai_raw)} to {pendingCategory}. The original drawing will be analyzed again for this type. Engineering edits and costing rows for this drawing will be replaced on success. Customer, order quantity and quotation scope are retained. Missing dimensions will be calculated only when supported by other data.</p>
+            {busy && <p role="status" aria-live="polite">Reanalyzing original source…</p>}</div>
+            <div className="training-modal-actions"><button autoFocus type="button" className="btn secondary" disabled={busy} onClick={()=>setPendingCategory("")}>Cancel</button><button type="button" className="btn primary" disabled={busy} onClick={()=>void reanalyzeCategory()}>{busy?"Reanalyzing…":"OK, reanalyze"}</button></div>
+          </div>
+        </div>
+      )}
 
       {pendingRateMasterSave && (
         <div className="training-modal-backdrop" role="presentation" onMouseDown={() => { setPendingRateMasterSave(null); setMsg("Rate applied to this quotation only. Rate Master was not changed."); }}>
@@ -7622,20 +7912,20 @@ export default function Page() {
         </div>
       )}
 
-      {deleteQuoteTarget && (
-        <div className="training-modal-backdrop" role="presentation" onMouseDown={() => setDeleteQuoteTarget(null)}>
+      {deleteQuoteTarget.length > 0 && (
+        <div className="training-modal-backdrop" role="presentation" onMouseDown={() => setDeleteQuoteTarget([])}>
           <div className="training-modal" role="dialog" aria-modal="true" aria-labelledby="delete-quotation-title" onMouseDown={(event) => event.stopPropagation()}>
             <div className="training-modal-icon">!</div>
             <div>
               <p className="eyebrow">QUOTATION HISTORY</p>
               <h3 id="delete-quotation-title">Delete quotation?</h3>
               <p>
-                Delete <b>{deleteQuoteTarget.name || deleteQuoteTarget.description || deleteQuoteTarget.id}</b> from Quotation History?
+                Delete <b>{deleteQuoteTarget.length === 1 ? (deleteQuoteTarget[0].name || deleteQuoteTarget[0].description || deleteQuoteTarget[0].id) : `${deleteQuoteTarget.length} selected quotations`}</b> from Quotation History?
                 This action cannot be undone.
               </p>
             </div>
             <div className="training-modal-actions">
-              <button className="btn secondary" onClick={() => setDeleteQuoteTarget(null)}>Cancel</button>
+              <button className="btn secondary" onClick={() => setDeleteQuoteTarget([])}>Cancel</button>
               <button className="btn danger" onClick={() => void confirmDeleteSavedQuote()}>Delete</button>
             </div>
           </div>
@@ -7791,8 +8081,8 @@ function EditableFeatureTable({
                           className="sheet-cell-input"
                           type={column.kind === "number" ? "number" : "text"}
                           step={column.kind === "number" ? "any" : undefined}
-                          value={value == null ? "" : String(value)}
-                          placeholder={column.placeholder || "—"}
+                          value={value == null || column.kind === "number" && Number(value)===0 ? "" : String(value)}
+                          placeholder={column.placeholder || (column.kind === "number" ? "Enter value" : "—")}
                           onChange={(event) => changeCell(rowIndex, column, event.target.value)}
                         />
                       </td>
@@ -7968,11 +8258,15 @@ function ReviewItems({
 
 function EngineeringDetails({
   data,
+  drawing,
   onChange
 }: {
   data: AIExtraction | null;
+  drawing: DrawingDetails;
   onChange: (data: AIExtraction) => void;
 }) {
+  const [openedFeature,setOpenedFeature]=useState<string>("");
+  useEffect(()=>{setOpenedFeature("");},[drawing.drawing_no,drawing.description, data?.manufacturing_category]);
   if (!data) {
     return (
       <div className="engineering-empty">
@@ -8008,7 +8302,9 @@ function EngineeringDetails({
   };
 
   const intelligence = data.engineering_intelligence;
-  const completeness = intelligence?.completeness;
+  const category = categoryOf(data);
+  const show = (key: keyof AIExtraction) => openedFeature===key || (key==="purchased_callouts"&&purchasedReviewItems(data,drawing,category).length>0) || showCostFeature(data,category,key);
+  const featureChoices: [keyof AIExtraction,string][]=[["assembly_parts","Assembly components"],["purchased_callouts","Purchased / standard components"],["dimensions","Dimensions & tolerances"],["holes","Holes / slots"],["threads","Threads / tapping"],["chamfers","Chamfers"],["bends","Bends"],["studs","Studs / fasteners"],["welds","Welds"],["manufacturing_processes","Manufacturing processes"],["surface_finish","Surface finish"]];
 
   const setIntelligence = (key: string, value: unknown) => {
     const current = data.engineering_intelligence || {
@@ -8166,17 +8462,13 @@ function EngineeringDetails({
     if (item && typeof item === "object" && !Array.isArray(item)) return item as Record<string, unknown>;
     return { type: "Finish", value: String(item || ""), unit: "", location: "", confidence: 80 };
   });
-  const notes = (data.notes || []).map((x) => String(x)).filter(note=>!/^Dimension:|^Detected hole pattern:|^Detected studs:|^Overall profile extents:|^DXF entities:/i.test(note));
-  const uncertain = Array.from(new Set([
-    ...(data.missing_or_uncertain || []).map((x) => String(x)),
-    ...(completeness?.review_required || []).map((x) => String(x))
-  ].filter(Boolean)));
+
 
   return (
     <div className="engineering-details vertical-edit-sheet">
       <section className="sheet-section engineering-intelligence-section">
         <div className="sheet-section-title">
-          <div><span>01</span><div><b>Engineering Classification</b><small>Document type, manufacturing route and quotation readiness</small></div></div>
+          <div><span>01</span><div><b>Engineering Classification</b><small>Document type and manufacturing route</small></div></div>
         </div>
 
         <div className="engineering-intelligence-grid">
@@ -8232,27 +8524,32 @@ function EngineeringDetails({
           <table>
             <thead><tr><th>Field</th><th>Value</th></tr></thead>
             <tbody>
-              <tr id="sheet-summary-drawing-no"><td>Drawing No.</td><td><input className="sheet-cell-input" value={data.drawing_no || ""} onChange={(e) => setSummaryText("drawing_no", e.target.value)}/></td></tr>
-              <tr id="sheet-summary-revision"><td>Revision</td><td><input className="sheet-cell-input" value={data.revision || ""} onChange={(e) => setSummaryText("revision", e.target.value)}/></td></tr>
+              <tr id="sheet-summary-drawing-no"><td>Drawing No.</td><td><input className="sheet-cell-input" value={data.drawing_no || ""} placeholder="Enter drawing number" onChange={(e) => setSummaryText("drawing_no", e.target.value)}/></td></tr>
+              <tr id="sheet-summary-revision"><td>Revision</td><td><input className="sheet-cell-input" value={data.revision || ""} placeholder="Enter revision" onChange={(e) => setSummaryText("revision", e.target.value)}/></td></tr>
               <tr id="sheet-summary-drawing-type">
                 <td>Drawing Type</td>
-                <td><input className="sheet-cell-input" value={data.drawing_type || ""} onChange={(e) => setSummaryText("drawing_type", e.target.value)}/></td>
+                <td><input className="sheet-cell-input" value={categoryOf(data)} readOnly title="Change drawing type in Drawing Review to reanalyze the source"/></td>
               </tr>
-              <tr id="sheet-summary-material"><td>Material Family</td><td><input className="sheet-cell-input" value={data.material?.family || ""} onChange={(e) => setMaterial("family", e.target.value)}/></td></tr>
-              <tr id="sheet-summary-grade"><td>Grade</td><td><input className="sheet-cell-input" value={data.material?.grade || ""} onChange={(e) => setMaterial("grade", e.target.value)}/></td></tr>
-              <tr id="sheet-summary-thickness"><td>Thickness (mm)</td><td><input className="sheet-cell-input" type="number" step="any" value={Number(data.thickness_mm ?? 0) > 0 ? Number(data.thickness_mm ?? 0) : ""} placeholder={dimensionApplicability(data,"Thickness") ? "Review required" : "N/A"} onChange={(e) => setSummaryNumber("thickness_mm", e.target.value)}/>{(data.notes || []).some((note) => String(note).startsWith("Predicted thickness:")) && <small className="summary-derived-note">Auto-predicted from drawing geometry</small>}</td></tr>
+              <tr id="sheet-summary-material"><td>Material Family</td><td><input className="sheet-cell-input" value={data.material?.family || ""} placeholder="Enter material" onChange={(e) => setMaterial("family", e.target.value)}/></td></tr>
+              <tr id="sheet-summary-grade"><td>Grade</td><td><input className="sheet-cell-input" value={data.material?.grade || ""} placeholder="Enter grade" onChange={(e) => setMaterial("grade", e.target.value)}/></td></tr>
+              {showCostThickness(data,category) && <tr id="sheet-summary-thickness"><td>Thickness (mm)</td><td><input className="sheet-cell-input" type="number" step="any" value={Number(data.thickness_mm ?? 0) > 0 ? Number(data.thickness_mm ?? 0) : ""} placeholder={dimensionApplicability(data,"Thickness") ? "Enter thickness" : "N/A"} min="0" onChange={(e) => {if(e.currentTarget.validity.valid)setSummaryNumber("thickness_mm", e.target.value);}}/><small className="summary-derived-note">{reviewFieldStatus(data,"thickness_mm",data.thickness_mm)} {data.manual_review_fields?.thickness_mm?"":data.stock_role_measurements?.thickness_mm?.basis||""}</small></td></tr>}
               <tr id="sheet-summary-weight">
                 <td>Weight (kg)</td>
                 <td>
-                  <input className="sheet-cell-input" type="number" step="any" value={Number(data.weight_kg || 0) > 0 ? Number(data.weight_kg) : ""} placeholder={dimensionApplicability(data,"Weight") ? "Review required" : "N/A"} onChange={(e) => setSummaryNumber("weight_kg", e.target.value)}/>
+                  <input className="sheet-cell-input" type="number" step="any" value={Number(data.weight_kg || 0) > 0 ? Number(data.weight_kg) : ""} placeholder={dimensionApplicability(data,"Weight") ? "Enter weight" : "N/A"} min="0" onChange={(e) => {if(e.currentTarget.validity.valid)setSummaryNumber("weight_kg", e.target.value);}}/>
+                  {data.assembly_weight_includes_purchased_parts && <small className="summary-derived-note">Assembly weight includes purchased fittings; material cost uses tube-only weight.</small>}
                   {data.weight_prediction && (
                     <small className="summary-derived-note" title={data.weight_prediction.basis}>
-                      Predicted {Number(data.weight_prediction.base_weight_kg || 0).toFixed(3)} kg + 1 kg allowance
+                      Predicted {Number(data.weight_prediction.base_weight_kg || 0).toFixed(3)} kg{Number(data.weight_prediction.allowance_kg||0)>0?` + ${Number(data.weight_prediction.allowance_kg).toFixed(3)} kg allowance`:""}
                     </small>
                   )}
                 </td>
               </tr>
-              <tr id="sheet-summary-quantity"><td>Product Quantity</td><td><input className="sheet-cell-input" type="number" min="1" step="1" value={data.product_quantity ?? ""} onChange={(e) => setSummaryNumber("product_quantity", e.target.value)}/></td></tr>
+              {[...simpleStockFields(data, categoryOf(data)), ...(stockFields[category]||[]).filter(([key]) => !simpleStockFields(data, categoryOf(data)).some(([shown])=>shown===key) && key!=="weight_kg" && (["casting_yield_pct","feedstock_yield_pct","volume_mm3","blank_area_mm2"].includes(key) || stockValue(data,key)!==""))].map(([key,label]) => {
+                const value=reviewFieldValue(data,drawing,categoryOf(data),key);
+                return <tr key={key}><td>{label}</td><td><input className="sheet-cell-input" type={key==="section_profile"?"text":"number"} min="0" step="any" value={value} placeholder="Not available — enter value" onChange={e=>{if(!e.currentTarget.validity.valid)return;const text=e.currentTarget.value;onChange({...data,manual_review_fields:{...data.manual_review_fields,[key]:true},manufacturing_review_fields:{...data.manufacturing_review_fields,[key]:text},review_confirmations:{...data.review_confirmations,[key]:""},[key]:key==="section_profile"?text:text===""?null:Number(text)});}}/><small className="summary-derived-note" title={data.stock_role_measurements?.[key]?.basis}>{reviewFieldStatus(data,key,value)} {reviewFieldStatus(data,key,value)!=="Manual"?(data.stock_role_measurements?.[key]?.basis||""):""}</small></td></tr>;
+              })}
+              <tr id="sheet-summary-quantity"><td>Product Quantity</td><td><input className="sheet-cell-input" type="number" min="1" step="1" value={data.product_quantity ?? drawing.quantity ?? ""} onChange={(e) => {if(e.currentTarget.validity.valid&&e.target.value)setSummaryNumber("product_quantity", e.target.value);}}/></td></tr>
             </tbody>
           </table>
         </div>
@@ -8260,32 +8557,32 @@ function EngineeringDetails({
 
       <section className="sheet-section">
         <div className="sheet-section-title">
-          <div><span>03</span><div><b>Drawing Features</b><small>Full-width editable tables arranged one-by-one</small></div></div>
+          <div><span>03</span><div><b>Drawing Features</b><small>Applicable engineering features and detected components</small></div></div>
+          <label><span className="sr-only">Add feature table</span><select className="sheet-cell-input" aria-label="Add feature table" value="" onChange={e=>setOpenedFeature(e.target.value)}><option value="">+ Add feature table</option>{featureChoices.filter(([key])=>!show(key)).map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label>
         </div>
 
         <div className="engineering-feature-stack">
-          <EditableFeatureTable sectionKey="assembly_parts" title="Assembly Components / Plates" columns={assemblyColumns} items={(data.assembly_parts || []) as Record<string, unknown>[]} onChange={(items) => setFeature("assembly_parts", items)}/>
-          <EditableFeatureTable sectionKey="dimensions" title="Dimensions & Tolerances" columns={dimensionsColumns} items={uniqueDimensionRows((data.dimensions || []) as Record<string, unknown>[])} onChange={(items) => setFeature("dimensions", items)}/>
-          <EditableFeatureTable sectionKey="holes" title="Holes / Slots / Counterbores" columns={holesColumns} items={(data.holes || []) as Record<string, unknown>[]} onChange={(items) => setFeature("holes", items)}/>
-          <EditableFeatureTable sectionKey="threads" title="Threads / Tapping" columns={threadsColumns} items={(data.threads || []) as Record<string, unknown>[]} onChange={(items) => setFeature("threads", items)}/>
-          <EditableFeatureTable sectionKey="chamfers" title="Chamfers" columns={chamferColumns} items={(data.chamfers || []) as Record<string, unknown>[]} onChange={(items) => setFeature("chamfers", items)}/>
-          <EditableFeatureTable sectionKey="bends" title="Bends" columns={bendsColumns} items={(data.bends || []) as Record<string, unknown>[]} onChange={(items) => setFeature("bends", items)}/>
-          <EditableFeatureTable sectionKey="studs" title="Studs / Fasteners" columns={studsColumns} items={(data.studs || []) as Record<string, unknown>[]} onChange={(items) => setFeature("studs", items)}/>
-          <EditableFeatureTable sectionKey="welds" title="Welds" columns={weldsColumns} items={(data.welds || []) as Record<string, unknown>[]} onChange={(items) => setFeature("welds", items)}/>
-          <EditableFeatureTable sectionKey="processes" title="Manufacturing Processes" columns={processColumns} items={(data.manufacturing_processes || []) as Record<string, unknown>[]} onChange={(items) => setFeature("manufacturing_processes", items)}/>
+          {show("assembly_parts") && <EditableFeatureTable sectionKey="assembly_parts" title="Assembly Components / Plates" columns={assemblyColumns} items={(data.assembly_parts || []) as Record<string, unknown>[]} onChange={(items) => setFeature("assembly_parts", items)}/>}
+          {show("purchased_callouts") && <EditableFeatureTable sectionKey="purchased_callouts" title="Purchased / Standard Components" columns={[{key:"description",label:"Component"},{key:"specification",label:"Specification"},{key:"quantity",label:"Qty",kind:"number"},{key:"source",label:"Drawing Basis"}]} items={purchasedReviewItems(data,drawing,category) as Record<string,unknown>[]} onChange={items=>setFeature("purchased_callouts",items)}/>}
+          {show("dimensions") && <EditableFeatureTable sectionKey="dimensions" title="Dimensions & Tolerances" columns={dimensionsColumns} items={uniqueDimensionRows((data.dimensions || []) as Record<string, unknown>[])} onChange={(items) => setFeature("dimensions", items)}/>}
+          {show("holes") && <EditableFeatureTable sectionKey="holes" title="Holes / Slots / Counterbores" columns={holesColumns} items={(data.holes || []) as Record<string, unknown>[]} onChange={(items) => setFeature("holes", items)}/>}
+          {show("threads") && <EditableFeatureTable sectionKey="threads" title="Threads / Tapping" columns={threadsColumns} items={(data.threads || []) as Record<string, unknown>[]} onChange={(items) => setFeature("threads", items)}/>}
+          {show("chamfers") && <EditableFeatureTable sectionKey="chamfers" title="Chamfers" columns={chamferColumns} items={(data.chamfers || []) as Record<string, unknown>[]} onChange={(items) => setFeature("chamfers", items)}/>}
+          {show("bends") && <EditableFeatureTable sectionKey="bends" title="Bends" columns={bendsColumns} items={(data.bends || []) as Record<string, unknown>[]} onChange={(items) => setFeature("bends", items)}/>}
+          {show("studs") && <EditableFeatureTable sectionKey="studs" title="Studs / Fasteners" columns={studsColumns} items={(data.studs || []) as Record<string, unknown>[]} onChange={(items) => setFeature("studs", items)}/>}
+          {show("welds") && <EditableFeatureTable sectionKey="welds" title="Welds" columns={weldsColumns} items={(data.welds || []) as Record<string, unknown>[]} onChange={(items) => setFeature("welds", items)}/>}
+          {show("manufacturing_processes") && <EditableFeatureTable sectionKey="processes" title="Manufacturing Processes" columns={processColumns} items={(data.manufacturing_processes || []) as Record<string, unknown>[]} onChange={(items) => setFeature("manufacturing_processes", items)}/>}
         </div>
       </section>
 
-      <section className="sheet-section">
+      {show("surface_finish") && <section className="sheet-section">
         <div className="sheet-section-title">
-          <div><span>04</span><div><b>Finish, Notes & Review</b><small>Editable drawing requirements retained with the costing record</small></div></div>
+          <div><span>04</span><div><b>Surface Finish</b><small>Detected finish and coating specifications</small></div></div>
         </div>
         <div className="engineering-feature-stack notes-stack">
-          <EditableFeatureTable sectionKey="surface-finish" title="Surface Finish / Coating" columns={finishColumns} items={finishes} onChange={(items) => setFeature("surface_finish", items)}/>
-          <div id="sheet-notes"><EditableTextList title="Drawing Notes / Special Requirements" items={notes} status="green" onChange={(items) => setFeature("notes", [...items, ...(data.notes || []).filter(note=>/^Dimension:|^Detected hole pattern:|^Detected studs:|^Overall profile extents:|^DXF entities:/i.test(String(note)))])}/></div>
-          {uncertain.length > 0 && <div id="sheet-review"><ReviewItems items={uncertain} data={data} onChange={(items) => setFeature("missing_or_uncertain", items)}/></div>}
+          {show("surface_finish") && <EditableFeatureTable sectionKey="surface-finish" title="Surface Finish / Coating" columns={finishColumns} items={finishes} onChange={(items) => setFeature("surface_finish", items)}/>}
         </div>
-      </section>
+      </section>}
     </div>
   );
 }
@@ -8475,12 +8772,14 @@ function PremiumEstimatorPanel({
 }
 
 function SummaryView({
+  weightPerPiece,
   summary,
   commercialAmountOverrides,
   finalPriceOverride,
   onChange,
   onPercentChange
 }: {
+  weightPerPiece: number;
   summary: QuoteSummary;
   commercialAmountOverrides: CommercialAmountOverrides;
   finalPriceOverride: number | null;
@@ -8553,7 +8852,7 @@ function SummaryView({
           value={finalPriceOverride ?? summary.selling_price}
           onChange={(e) => void onChange("selling_price", e.target.value)}
         />
-        <small>Editable final quotation price</small>
+        <small>Weight / Piece: {weightPerPiece > 0 ? `${weightPerPiece.toFixed(3)} kg` : "—"}</small><small>Editable final quotation price</small>
       </div>
     </div>
   );
@@ -8565,21 +8864,35 @@ function Recent({
   quotes,
   onRename,
   onEdit,
-  onDelete
+  onDelete,
+  onBulkDelete,
+  deleting = false
 }: {
   quotes: QuoteRecord[];
   onRename: (quote: QuoteRecord) => void;
   onEdit: (quote: QuoteRecord) => void;
   onDelete: (quote: QuoteRecord) => void;
+  onBulkDelete?: (quotes: QuoteRecord[]) => void;
+  deleting?: boolean;
 }) {
+  const [selected,setSelected]=useState<Set<string>>(new Set());
   const [search,setSearch]=useState("");
   const [status,setStatus]=useState("all");
   const filtered=quotes.filter(q=>[q.name,q.id,q.drawing_no,q.customer,q.description,q.revision].some(v=>String(v||"").toLowerCase().includes(search.trim().toLowerCase())) && (status==="all" || String(q.status||"Completed").toLowerCase().includes(status)));
+  const selectedVisible = filtered.filter(q => selected.has(q.id));
+  const allSelected = filtered.length > 0 && selectedVisible.length === filtered.length;
+  const toggleAll = () => setSelected(allSelected ? new Set() : new Set(filtered.map(q => q.id)));
   return (
     <div className="quote-history-wrap">
-      <div className="page-list-filter"><label>Search quotations<input type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Customer, drawing or quotation"/></label><label>Status<select value={status} onChange={e=>setStatus(e.target.value)}><option value="all">All statuses</option>{Array.from(new Set(quotes.map(q=>String(q.status||"Completed").toLowerCase()))).sort().map(v=><option key={v} value={v}>{v}</option>)}</select></label><span role="status">{filtered.length} of {quotes.length} quotations</span></div>
-      <div className="quote-history-table">
+      <div className="page-list-filter"><label>Search quotations<input type="search" value={search} onChange={e=>{setSearch(e.target.value);setSelected(new Set());}} placeholder="Customer, drawing or quotation"/></label><label>Status<select value={status} onChange={e=>{setStatus(e.target.value);setSelected(new Set());}}><option value="all">All statuses</option>{Array.from(new Set(quotes.map(q=>String(q.status||"Completed").toLowerCase()))).sort().map(v=><option key={v} value={v}>{v}</option>)}</select></label><span role="status">{filtered.length} of {quotes.length} quotations</span></div>
+      {onBulkDelete && <div className="page-list-filter history-selection-toolbar">
+        <button type="button" className="btn secondary" disabled={deleting || !filtered.length} onClick={toggleAll}>{allSelected ? "Deselect All" : "Select All"}</button>
+        <span role="status">{selectedVisible.length} selected (current filter)</span>
+        <button type="button" className="btn danger" disabled={deleting || !selectedVisible.length} onClick={() => onBulkDelete(selectedVisible)}>{deleting ? "Deleting…" : "Delete Selected"}</button>
+      </div>}
+      <div className={`quote-history-table${onBulkDelete ? " selectable-history" : ""}`}>
         <div className="qh-row qh-head">
+          {onBulkDelete && <span><input type="checkbox" aria-label="Select all matching quotations" checked={allSelected} disabled={deleting || !filtered.length} onChange={toggleAll}/></span>}
           <span>Name</span>
           <span>Date & Time</span>
           <span>Drawing</span>
@@ -8595,6 +8908,7 @@ function Recent({
           return bTime - aTime;
         }).map((quote) => (
           <div className="qh-row" key={quote.id}>
+            {onBulkDelete && <span><input type="checkbox" aria-label={`Select quotation ${quote.id}`} checked={selected.has(quote.id)} disabled={deleting} onChange={e => setSelected(current => {const next = new Set(current); if(e.target.checked) next.add(quote.id); else next.delete(quote.id); return next;})}/></span>}
             <span>
               <b>{quote.name || quote.description || quote.id}</b>
               <small>{quote.id}</small>
@@ -8603,6 +8917,7 @@ function Recent({
             <span>
               <b>{quote.drawing_no}</b>
               <small>Rev {quote.revision || "—"}</small>
+              {Number(quote.drawing?.weight_kg)>0&&<small>{Number(quote.drawing?.weight_kg).toFixed(3)} kg/pc</small>}
             </span>
             <span>{quote.customer}</span>
             <span><i className={`history-status ${String(quote.status || "").toLowerCase().includes("draft") ? "draft" : String(quote.status || "").toLowerCase().includes("revised") ? "revised" : "completed"}`}>{quote.status || "Completed"}</i></span>
@@ -8614,7 +8929,7 @@ function Recent({
               <button type="button" className="mini" onClick={() => onRename(quote)}>
                 Rename
               </button>
-              <button type="button" className="mini delete" onClick={() => onDelete(quote)}>
+              <button type="button" className="mini delete" disabled={deleting} onClick={() => onDelete(quote)}>
                 Delete
               </button>
             </span>

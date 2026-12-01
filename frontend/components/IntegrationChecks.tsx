@@ -1,0 +1,16 @@
+"use client";
+import {useState} from 'react';
+import * as api from '@/lib/api';
+const providers = ['openai','gemini','ocr_space','groq','google_cloud_vision'] as const;
+const labels = {openai:'OpenAI GPT',gemini:'Gemini',ocr_space:'OCR.Space',groq:'Groq',google_cloud_vision:'Google Cloud Vision'};
+export default function IntegrationChecks(){
+ const [status,setStatus]=useState<Awaited<ReturnType<typeof api.integrationStatus>>|null>(null);
+ const [results,setResults]=useState<Record<string,Awaited<ReturnType<typeof api.testIntegration>>>>({});
+ const [pending,setPending]=useState(''); const [error,setError]=useState('');
+ async function check(){setPending('status');setError('');try{setStatus(await api.integrationStatus());}catch(e){setError(e instanceof Error?e.message:'Connection check failed');}finally{setPending('');}}
+ async function test(provider:typeof providers[number]){setPending(provider);setError('');try{const result=await api.testIntegration(provider);setResults(old=>({...old,[provider]:result}));}catch(e){setError(e instanceof Error?e.message:'Provider test failed');}finally{setPending('');}}
+ return <section className="integration-checks" aria-label="Integration checks"><div className="integration-head"><div><h3>Service connections</h3><p>Check actual responses using a synthetic test drawing. No customer drawing is sent. Tests may consume API quota.</p></div><button type="button" className="btn secondary" disabled={!!pending} onClick={()=>void check()}>{pending==='status'?'Checking…':'Check configuration'}</button></div>
+ {error&&<p className="ml-error" role="alert">{error}</p>}
+ {status&&<><p className="integration-db" role="status">Database: <strong>{status.database_connected?'Connected':'Unavailable'}</strong> · {status.storage_backend} · External processing: {status.external_drawing_processing_allowed?'Allowed':'Disabled'}</p>{status.firebase_quota && !['not_applicable','unavailable'].includes(status.firebase_quota.circuit) && <p className="integration-db" role="status">Firestore protection: <strong>{status.firebase_quota.circuit==='open'?`Cooling down (${status.firebase_quota.retry_after_seconds ?? 0}s)`:'Ready'}</strong> · RPC attempts: {status.firebase_quota.remote_operations ?? 0} · Prevented calls: {status.firebase_quota.blocked_operations ?? 0} · Rate/settings cache hits: {status.firebase_quota.cache_hits ?? 0} · Quota errors: {status.firebase_quota.quota_errors ?? 0}. These are local process counters, not Firebase billing totals.</p>}<div className="integration-grid">{providers.map(provider=>{const cfg=status.providers[provider];const result=results[provider];return <article key={provider}><div><strong>{labels[provider]}</strong><small>{cfg?.enabled?'Enabled — live test needed':cfg?.configured?'Configured · disabled':'Not configured'}</small></div><button type="button" className="btn secondary" disabled={!!pending||!cfg?.enabled} onClick={()=>void test(provider)}>{pending===provider?'Testing…':'Test API'}</button>{result&&<div className="integration-result" data-result={result.status} role="status"><strong>{result.status.replace(/_/g,' ')}</strong><span>{result.detail}</span>{result.model&&<small>{result.model}</small>}</div>}</article>})}</div></>}
+ </section>;
+}

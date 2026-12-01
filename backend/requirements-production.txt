@@ -10,3 +10,7 @@ pillow
 openpyxl
 reportlab
 ezdxf>=1.4,<2
+
+# Firebase persistence and optional Vision OCR
+firebase-admin>=6,<8
+google-cloud-vision>=3,<4

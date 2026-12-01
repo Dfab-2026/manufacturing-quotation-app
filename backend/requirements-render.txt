@@ -22,3 +22,7 @@ onnxruntime>=1.18,<2
 
 # Detect ruled content boxes on native and scanned drawing pages.
 opencv-python-headless>=4.8,<5
+
+# Firebase persistence and optional Vision OCR
+firebase-admin>=6,<8
+google-cloud-vision>=3,<4

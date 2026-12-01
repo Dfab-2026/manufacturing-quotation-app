@@ -1,16 +1,25 @@
 from __future__ import annotations
-from app.manual_rfq import ADDITIONS, SOURCE, apply_template_defaults, upgrade_starter, feature_count, positive, laser_units, historical_note
+from app.standard_catalog import catalog_rows
+from app.stock_catalog import stock_rows
+from app.sheet_master import normalize_sheet
+from app.manual_rfq import reference as manual_reference, ADDITIONS, SOURCE, apply_template_defaults, upgrade_starter, feature_count, positive, laser_units, historical_note
 from app.manufacturing_scope import standard_component
 from app.extraction.detail_ocr import read_detail, detail_text, cached_regions
+from app.extraction import cloud_providers, provider_probe
+from app import manufacturing_learning as learning
+from app.extraction.completeness import coverage
+from app.db import save_drawing_candidate, drawing_candidates_for_export, save_learning_sample, get_learning_sample, list_learning_samples, save_learning_benchmark_source
 from app.extraction.ocr_runtime import ocr_configuration, smoke_test
 from app.extraction.dimension_cleanup import clean_dimensions, dimension_name
-from app.extraction.product_regions import source_text, geometry_text, administrative, dxf_administrative, normalize_length_units, field_applicability, vector_dimension_callouts
+from app.extraction.product_regions import source_text, geometry_text, administrative, dxf_administrative, normalize_length_units, field_applicability, vector_dimension_callouts, native_standalone_dimension_callouts, native_oriented_dimension_callouts
 from app.drawing_evidence import attach_pdf_evidence, attach_dxf_evidence, attach_image_evidence, render_pdf_evidence_page, EVIDENCE_VERSION
-from app.rfq_material import normalize_wall, pipe_dimensions, purchased_callouts, recover_printed_thickness, normalize_thickness, recover_cad_thickness
+from app.rfq_material import normalize_wall, pipe_dimensions, recover_positioned_round, developed_tube_length, is_round_tube, purchased_callouts, recover_printed_thickness, normalize_thickness, recover_cad_thickness
+from app.extraction.stock_roles import recover_stock_roles
 from app.engineering_intelligence import enrich_engineering_intelligence, build_cost_trace
 from app.premium_engine import build_premium_estimate
-from app.quotation_document import make_quotation_pdf
+from app.quotation_document import make_quotation_pdf, net_weight_labels
 from app.db import (
+    PERSISTENCE_BACKEND,
     DATABASE_CONFIGURED,
     LOCAL_DATABASE,
     DATABASE_ENGINE_FALLBACK,
@@ -23,6 +32,7 @@ from app.db import (
     latest_review_by_hash,
     latest_extraction_by_hash,
     load_store,
+    mutate_quotations,
     save_store,
     training_samples_for_export,
     upsert_training_sample,
@@ -37,6 +47,7 @@ from app.db import (
 from datetime import datetime, timezone
 from hashlib import sha256
 from io import BytesIO
+from xml.sax.saxutils import escape as xml_escape
 from pathlib import Path
 from typing import Literal
 from concurrent.futures import ThreadPoolExecutor
@@ -59,7 +70,9 @@ import pymupdf as fitz
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import Response, StreamingResponse, JSONResponse
+from app.quota_cache import QuotaPaused
+from app.access_control import gateway_required, gateway_decision
 from starlette.concurrency import run_in_threadpool
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -80,11 +93,11 @@ def now() -> str:
 
 
 _HOT_CACHE: dict[str, object] = {}
-_HOT_CACHE_NAMES = {"rates", "settings", "quotations", "actuals"}
+_HOT_CACHE_NAMES = {"rates", "settings", "actuals"}
 
 
 def load(name: str, default):
-    if name in _HOT_CACHE_NAMES and name in _HOT_CACHE:
+    if PERSISTENCE_BACKEND == "local" and name in _HOT_CACHE_NAMES and name in _HOT_CACHE:
         return _HOT_CACHE[name]
 
     try:
@@ -92,7 +105,11 @@ def load(name: str, default):
     except Exception as exc:
         # Database persistence is optional for the extraction critical path.
         # A cold/unavailable remote DB must never stop FastAPI from analyzing.
-        print(f"[DB READ WARNING] {name}: {type(exc).__name__}: {exc}")
+        if not isinstance(exc, QuotaPaused):
+            print(f"[DB READ WARNING] {name}: {type(exc).__name__}: {exc}")
+        if name == "quotations" or (PERSISTENCE_BACKEND == "firebase" and name not in {"settings", "rates"}):
+            if isinstance(exc, QuotaPaused): raise
+            raise HTTPException(status_code=503, detail="Persistence unavailable; retry after checking configuration.") from exc
         value = default
 
     if name in _HOT_CACHE_NAMES:
@@ -107,7 +124,10 @@ def save(name: str, data) -> None:
     except Exception as exc:
         # Keep the current request operational; callers that require confirmed
         # persistence have dedicated endpoints which can report DB availability.
-        print(f"[DB WRITE WARNING] {name}: {type(exc).__name__}: {exc}")
+        if isinstance(exc, QuotaPaused): raise
+        print(f"[DB WRITE WARNING] {name}: {type(exc).__name__}")
+        if PERSISTENCE_BACKEND == "firebase" or name == "rates":
+            raise HTTPException(status_code=503, detail="Rate/database save failed. Your changes have not been confirmed saved.") from exc
 
     if name in _HOT_CACHE_NAMES:
         _HOT_CACHE[name] = data
@@ -213,7 +233,7 @@ def default_rate_items():
         _rate("COMM-WASTE", "COMMERCIAL", "Material Wastage", "", "%", 8, 60, "Applied to material cost"),
         _rate("COMM-OH", "COMMERCIAL", "Factory Overhead", "", "%", 12, 65, "Applied to direct cost + material wastage"),
         _rate("COMM-MARKUP", "COMMERCIAL", "Profit / Markup", "", "%", 15, 80, "Applied to manufacturing cost"),
-    ] + [_rate(rid, cat, name, grade, unit, price, 75, SOURCE + evidence) for rid,cat,name,grade,unit,price,evidence in ADDITIONS])
+    ] + [_rate(rid, cat, name, grade, unit, price, 75, SOURCE + evidence) for rid,cat,name,grade,unit,price,evidence in ADDITIONS] + [_rate(rid,cat,name,grade,unit,price,60,notes) for rid,cat,name,grade,unit,price,notes in catalog_rows()] + [_rate(*row) for row in stock_rows()])
 
 
 def _repair_default_rates(existing_rates: list[dict] | None) -> tuple[list[dict], int]:
@@ -279,6 +299,11 @@ def _repair_default_rates(existing_rates: list[dict] | None) -> tuple[list[dict]
             row["notes"] = default.get("notes", "Starter rate - edit in Rate Master")
             changed += 1
 
+    for i, row in enumerate(rows):
+        normalized = normalize_sheet(row)
+        if normalized != row:
+            rows[i] = normalized
+            changed += 1
     return rows, changed
 
 
@@ -300,7 +325,11 @@ def workbook_rate_rows(current):
 
 def sync_workbook_rates(force=False):
     marker = load_store('workbook_rate_import_v76', {})
-    current = load_store('rates', [])
+    if force and PERSISTENCE_BACKEND == 'firebase':
+        from app.firebase_store import repository
+        current = repository().load('rates', [], fresh=True)
+    else:
+        current = load_store('rates', [])
     if marker and not force:
         return current
     repaired, _ = _repair_default_rates(current)
@@ -313,19 +342,20 @@ def sync_workbook_rates(force=False):
 
 
 def ensure_default_rates() -> tuple[list[dict], int]:
-    current = load("rates", [])
+    current = load_store("rates", []) if PERSISTENCE_BACKEND == "firebase" else load("rates", [])
     repaired, changed = _repair_default_rates(
         current if isinstance(current, list) else []
     )
 
     if changed or not isinstance(current, list):
-        save("rates", repaired)
+        save_store("rates", repaired)
+        _HOT_CACHE["rates"] = repaired
 
     return repaired, changed
 
 
 def ensure_data():
-    current_settings = load("settings", None)
+    current_settings = load_store("settings", None) if PERSISTENCE_BACKEND == "firebase" else load("settings", None)
 
     if not isinstance(current_settings, dict):
         save("settings", defaults_settings())
@@ -334,16 +364,20 @@ def ensure_data():
             **defaults_settings(),
             **current_settings,
         }
-        save("settings", merged_settings)
+        if merged_settings != current_settings:
+            save("settings", merged_settings)
 
     # Always guarantee the complete built-in starter Rate Master.
     ensure_default_rates()
     sync_workbook_rates()
 
+    if PERSISTENCE_BACKEND == 'firebase':
+        # Empty Firestore collections already have the correct logical default.
+        # Do not download the entire history at every backend startup.
+        return
     for name, default in [
         ("extractions", []),
         ("reviews", []),
-        ("quotations", []),
         ("revisions", []),
         ("actuals", []),
         ("approvals", []),
@@ -389,8 +423,13 @@ else:
         _HOT_CACHE.setdefault("quotations", [])
         _HOT_CACHE.setdefault("actuals", [])
 
-EXTRACTION_PIPELINE_VERSION = "fastapi-product-regions-v24-native-pdf-callouts"
+EXTRACTION_PIPELINE_VERSION = "v150-single-solid-material"
 MAX_UPLOAD_BYTES = max(1, int(os.getenv("MAX_UPLOAD_MB", "100"))) * 1024 * 1024
+
+
+def _safe_download_filename(filename):
+    name = str(filename or 'drawing').replace('\\', '/').rsplit('/', 1)[-1]
+    return re.sub(r'[^A-Za-z0-9._-]+', '_', name).strip('._')[:180] or 'drawing'
 
 
 async def read_upload(file: UploadFile) -> bytes:
@@ -414,6 +453,33 @@ async def read_upload(file: UploadFile) -> bytes:
 
 app = FastAPI(title="AI Manufacturing Quotation API", version="0.15.0")
 
+@app.exception_handler(QuotaPaused)
+async def firestore_quota_handler(request, exc):
+    return JSONResponse(status_code=503, headers={'Retry-After':str(exc.retry_after)}, content={'detail':str(exc), 'code':'FIREBASE_QUOTA_PAUSED','retry_after_seconds':exc.retry_after})
+
+
+def firebase_quota_status():
+    if PERSISTENCE_BACKEND != 'firebase': return {'circuit':'not_applicable'}
+    try:
+        from app.firebase_store import repository
+        return repository().quota_status()
+    except Exception:
+        return {'circuit':'unavailable'}
+
+@app.get('/api/database/quota-status')
+def database_quota_status():
+    return firebase_quota_status()
+
+
+def require_cloud_master(name, default):
+    # Mutation paths must not construct replacement lists from starter defaults
+    # when the real Rate Master cannot be read.
+    if PERSISTENCE_BACKEND == 'firebase':
+        from app.firebase_store import repository
+        return repository().load(name,default,fresh=True)
+    return load(name,default)
+
+
 _allowed_origins = [
     "http://localhost:3000",
     "http://127.0.0.1:3000",
@@ -432,14 +498,42 @@ for _frontend_origin in _frontend_origins:
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_origins,
-    allow_origin_regex=r"https://.*\.vercel\.app",
+    allow_origin_regex=None,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["Content-Disposition"],
+    expose_headers=["Content-Disposition", "Retry-After", "X-Rate-Master-Source", "X-Settings-Source"],
 )
 
 app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+# Public readiness contains no customer data or provider configuration.
+@app.get('/healthz')
+def public_readiness():
+    if gateway_required() and len(os.getenv('QUOTATION_GATEWAY_SECRET','')) < 32:
+        return JSONResponse(status_code=503, content={'status':'gateway_not_configured'})
+    return {'status':'ok'}
+
+@app.middleware('http')
+async def enforce_private_gateway(request, call_next):
+    if request.url.path == '/healthz' and request.method == 'GET':
+        return await call_next(request)
+    decision = gateway_decision(request.headers.get('X-Quotation-Gateway'))
+    if decision != 200:
+        return JSONResponse(status_code=decision, content={'detail': 'Private gateway authentication required.' if decision == 401 else 'Private gateway is not configured.'}, headers={'Cache-Control':'no-store'})
+    if gateway_required() and request.method not in {"GET", "HEAD", "OPTIONS"}:
+        origin = request.headers.get("origin")
+        if request.headers.get("sec-fetch-site") == "cross-site" or (origin and origin.rstrip("/") not in _allowed_origins):
+            return JSONResponse(status_code=403, content={"detail":"Cross-origin mutation rejected."}, headers={"Cache-Control":"no-store"})
+    response = await call_next(request)
+    if gateway_required():
+        response.headers['Cache-Control'] = 'private, no-store'
+    return response
+
+@app.get("/api/integrations/status")
+def integrations_status():
+    return {"storage_backend": PERSISTENCE_BACKEND, "database_connected": db_ping(), "firebase_quota": firebase_quota_status(), "providers": cloud_providers.status(), "external_drawing_processing_allowed": cloud_providers.permitted()}
+
 
 
 class Drawing(BaseModel):
@@ -464,6 +558,13 @@ class RateItem(BaseModel):
     active: bool = True
     notes: str = ""
     updated_at: str = ""
+    length_mm: float | None = None
+    width_mm: float | None = None
+    thickness_mm: float | None = None
+    density_kg_m3: float | None = None
+    sheet_size: Literal["Full", "Half", "Quarter", "Custom"] | None = None
+    sheet_weight_kg: float | None = None
+    sheet_reference: str | None = None
 
 
 class Row(BaseModel):
@@ -479,6 +580,10 @@ class Row(BaseModel):
     rateId: str | None = None
     rateSource: str = "Manual / Included"
     criticalScore: int = Field(default=50, ge=0, le=100)
+    manualQuantity: bool | None = None
+    stockUnitWeightKg: float | None = Field(default=None, gt=0)
+    stockCapacity: int | None = Field(default=None, gt=0)
+    stockOrderQty: int | None = Field(default=None, gt=0)
 
 
 class CostReq(BaseModel):
@@ -538,6 +643,7 @@ class RevisionReq(BaseModel):
 
 
 class QuoteReq(BaseModel):
+    draft_id: str | None = None
     customer: str
     drawing: Drawing
     summary: Summary
@@ -604,6 +710,7 @@ class BatchPdfReq(BaseModel):
 
 
 class BatchSaveReq(BaseModel):
+    draft_ids: list[str] = Field(default_factory=list)
     customer: str
     mode: Literal["separate", "merge"]
     items: list[BatchQuoteItem]
@@ -1877,7 +1984,7 @@ def extract_drawing_fields(content: bytes, filename: str, supplemental_text: str
         ],
         raw_text,
     )
-    if desc_match:
+    if desc_match and not cloud_providers.is_view_label(desc_match.group(1)):
         description = desc_match.group(1).strip()
 
     notes = []
@@ -2104,6 +2211,13 @@ def _derive_local_geometry_weight(ai_raw: dict, drawing: Drawing, text: str) -> 
 
     description = _norm(f"{drawing.description} {' '.join(str(x) for x in (ai_raw.get('notes') or []))}")
 
+    if is_round_tube(ai_raw):
+        od, inner = pipe_dimensions(ai_raw)
+        length = developed_tube_length(ai_raw)
+        if od > inner > 0 and length > 0 and abs((od-inner)/2-thickness)<=max(.01,thickness*.01):
+            return round(math.pi*(od**2-inner**2)/4*length*density,4), 'geometry_tube: verified-role diameters and developed length', 65
+        return 0.0, '', 0
+
     # Flange / washer / ring / adaptor: annular-cylinder calculation when OD
     # and ID/bore can be read by name. Hole subtraction is applied when known.
     if any(token in description for token in ("FLANGE", "RING", "WASHER", "ADAPTOR", "ADAPTER")):
@@ -2296,6 +2410,26 @@ def _resolve_overall_axes_from_dimensions(
                 width = od
             notes.append(f"Overall X/Y derived from explicit flange outer diameter Ø{od:g} mm; engineer confirmation recommended.")
 
+    # Native CAD PDFs often provide unlabelled dimensions whose orientation is
+    # still explicit in the vector drawing. Use the largest supported horizontal
+    # and vertical callouts as provisional overall axes. These remain reviewable
+    # and never override explicitly named Length/Width values.
+    if length is None or width is None:
+        horizontal=[]; vertical=[]
+        for dim in dimensions:
+            if not isinstance(dim, dict): continue
+            label=str(dim.get("label") or "")
+            try:
+                value=float(dim.get("value_mm") or 0); confidence=int(dim.get("confidence") or 0); qty=int(dim.get("quantity") or 1)
+            except (TypeError,ValueError): continue
+            if value <= 0 or confidence < 85 or qty != 1: continue
+            if label == "Horizontal Dimension": horizontal.append(value)
+            elif label == "Vertical Dimension": vertical.append(value)
+        if length is None and horizontal:
+            length=max(horizontal); notes.append(f"Overall length provisionally mapped from the largest supported horizontal PDF dimension ({length:g} mm); confirm before release.")
+        if width is None and vertical:
+            width=max(vertical); notes.append(f"Overall width provisionally mapped from the largest supported vertical PDF dimension ({width:g} mm); confirm before release.")
+
     # For ordinary prismatic drawings, two strong generic linear callouts can
     # provide the envelope when the title block omits LENGTH/WIDTH labels.  Do
     # not use feature dimensions, low-confidence OCR, or duplicated values.
@@ -2334,7 +2468,7 @@ def _resolve_overall_axes_from_dimensions(
     return length, width, notes
 
 
-def _local_fastapi_engineering_extract(content: bytes, filename: str, include_ocr: bool = True) -> tuple[dict, Drawing, list[Row], list[str], str]:
+def _local_fastapi_engineering_extract(content: bytes, filename: str, include_ocr: bool = True, external_regions=None) -> tuple[dict, Drawing, list[Row], list[str], str]:
     """Free/local engineering extraction used by FastAPI.
 
     No cloud AI is called here. Vector/text PDFs are parsed with PyPDF/PyMuPDF
@@ -2359,14 +2493,19 @@ def _local_fastapi_engineering_extract(content: bytes, filename: str, include_oc
         ocr_started = perf_counter()
         ocr_text, ocr_warnings = _extract_local_ocr_text(content, filename, text_hint=vector_text)
         stage_timings["ocr_ms"] = round((perf_counter() - ocr_started) * 1000, 1)
-    raw_text, metadata_text, full_text, excluded_count = source_text(content, filename, cached_regions(content) if include_ocr else [])
+    positioned_regions = [*(cached_regions(content) if include_ocr else []), *(external_regions or [])]
+    raw_text, metadata_text, full_text, excluded_count = source_text(content, filename, positioned_regions)
     # No filename or title-block values in dimensional regex input. Keep
     # document identifiers and separately stated material/weight as metadata.
     combined = _merge_text_sources(raw_text, metadata_text, native_callout_text)
     drawing, base_rows, _source, warnings, text_preview = extract_drawing_fields(
         content, "drawing" + suffix, supplemental_text=raw_text if suffix != ".pdf" else "", primary_text=raw_text if suffix == ".pdf" else None
     )
-    if drawing.description == clean_filename_description("drawing" + suffix): drawing.description = clean_filename_description(filename)
+    title_match = re.search(r"(?:^|\n)\s*(?:TITLE|DESCRIPTION)\s*[:=]\s*([^\n]{3,160})", full_text, re.I)
+    if title_match and not cloud_providers.is_view_label(title_match.group(1)):
+        drawing.description = title_match.group(1).strip()
+    elif drawing.description == clean_filename_description("drawing" + suffix) or cloud_providers.is_view_label(drawing.description):
+        drawing.description = clean_filename_description(filename)
     # A source PDF's explicit title-block identifier always wins. Filename
     # identifiers are lower-confidence fallbacks only, never drawing geometry.
     filename_stem = Path(filename).stem
@@ -2612,11 +2751,33 @@ def _local_fastapi_engineering_extract(content: bytes, filename: str, include_oc
         match=re.fullmatch(r"\s*(\d+(?:[.,]\d+)?)\s*mm\s*",line,re.I)
         if match: add_dim("Linear Dimension",parse_float_match(match),90,1,line.strip())
     if suffix == ".pdf":
+        vector_values: set[float] = set()
         try:
             for value,callout in vector_dimension_callouts(content):
+                vector_values.add(round(float(value), 6))
                 add_dim("Linear Dimension",value,90,1,callout)
         except Exception as exc:
             warnings.append(f"Vector dimension-line analysis could not complete ({type(exc).__name__}); review unlabelled callouts.")
+        # Some CAD exporters draw arrowheads as filled paths rather than short
+        # line segments. In that case vector_dimension_callouts cannot prove the
+        # baseline, although the native PDF text still exposes the dimension
+        # value in the product view. Recover only standalone product-region
+        # numeric tokens and keep them generic/reviewable.
+        try:
+            oriented = native_oriented_dimension_callouts(content)
+            oriented_keys = set()
+            for item in oriented:
+                value=float(item.get("value_mm") or 0); callout=str(item.get("callout") or "")
+                orientation=str(item.get("orientation") or "")
+                label = "Diameter" if item.get("diameter") else ("Horizontal Dimension" if orientation == "horizontal" else "Vertical Dimension" if orientation == "vertical" else "Linear Dimension")
+                add_dim(label, value, int(item.get("confidence") or 88), 1, callout)
+                oriented_keys.add((round(value,6),callout))
+            for value, callout in native_standalone_dimension_callouts(content):
+                if (round(float(value),6),str(callout)) in oriented_keys: continue
+                confidence = 88 if round(float(value), 6) in vector_values else 82
+                add_dim("Linear Dimension", value, confidence, 1, callout)
+        except Exception as exc:
+            warnings.append(f"Native standalone dimension recovery could not complete ({type(exc).__name__}); review unlabelled callouts.")
 
     dimensions = clean_dimensions(dimensions)
     holes: list[dict] = []
@@ -2875,6 +3036,9 @@ def _local_fastapi_engineering_extract(content: bytes, filename: str, include_oc
         },
     }
 
+    # A diameter symbol alone does not identify a tube wall. Use named
+    # semantic roles from the current drawing, never largest/smallest sorting.
+    recover_positioned_round(ai_raw, content, filename, positioned_regions)
     # Recover explicit thickness/OD/ID from both native and optical source
     # before calculating the mass and building the costing rows.
     if not positive(ai_raw.get("thickness_mm")) and "Thickness" not in conflicting_fields:
@@ -2956,8 +3120,13 @@ def _local_fastapi_engineering_extract(content: bytes, filename: str, include_oc
         if not dimensions:
             ai_raw["missing_or_uncertain"].append("No reliable dimensional callouts were parsed from the text layer.")
 
-    if include_ocr:
-        ai_raw["optical_text_regions"] = cached_regions(content)
+    from app.extraction.positioned_fields import category_from_source
+    source_category = category_from_source(raw_text, metadata_text)
+    if source_category:
+        ai_raw['manufacturing_category'] = source_category
+        ai_raw['manufacturing_category_source'] = 'explicit_source_wording_prediction'
+    if positioned_regions or include_ocr:
+        ai_raw["optical_text_regions"] = positioned_regions
         ai_raw["missing_or_uncertain"].extend(ocr_warnings)
     ai_raw = enrich_engineering_intelligence(
         ai_raw,
@@ -3280,7 +3449,7 @@ def ai_result_to_drawing(ai_data: dict) -> Drawing:
         label = str(dim.get("label") or dim.get("type") or "").strip()
         tolerance = str(dim.get("tolerance") or "").strip()
         qty = int(dim.get("quantity") or 1)
-        if value is not None:
+        if positive(value):
             detail = f"Dimension: {label + ' ' if label else ''}{value} mm"
             if tolerance:
                 detail += f" ({tolerance})"
@@ -3456,7 +3625,7 @@ def find_material_rate_from_ai(ai_data: dict) -> dict | None:
 
     # Generic grade/name comparison.
     for rate in rates_list():
-        if rate.get("category") != "MATERIAL" or not rate.get("active", True):
+        if rate.get("category") != "MATERIAL" or not rate.get("active", True) or str(rate.get("unit", "")).lower() not in ("kg", "kgs", "kilogram", "kilograms", "inr/kg", "₹/kg"):
             continue
         rate_grade = _norm(rate.get("grade", ""))
         rate_name = _norm(rate.get("name", ""))
@@ -3511,7 +3680,7 @@ def process_rate_id(process_name: str) -> str | None:
         (("POLISH",), "PROC-POLISH"),
         (("POWDERCOAT",), "PROC-COAT"),
         (("INSPECT", "QC"), "PROC-QC"),
-        (("SAW", "RAWCUT", "STOCKCUT"), "PROC-SAW"),
+        (("SAW", "RAWCUT", "STOCKCUT", "TUBECUT", "PIPECUT", "MEMBERCUT"), "PROC-SAW"),
         (("CNCTURN", "TURNING", "LATHE"), "PROC-TURN"),
         (("CNCMILL", "MILLING"), "PROC-MILL"),
         (("MANUALMILL",), "PROC-MANUAL-MILL"),
@@ -3837,7 +4006,7 @@ def _feature_quantity(items: list, default_each: int = 1) -> int:
         if not isinstance(item, dict):
             continue
         try:
-            qty = int(item.get("quantity") or default_each)
+            qty = int(item.get("quantity") if item.get("quantity") is not None else default_each)
         except (TypeError, ValueError):
             qty = default_each
         total += max(0, qty)
@@ -3889,43 +4058,31 @@ def _recommended_processes(ai_data: dict, drawing: Drawing) -> list[tuple[str, s
     chamfers = _feature_quantity(ai_data.get("chamfers") or [], 1)
     bends = _feature_quantity(ai_data.get("bends") or [], 1)
 
-    if sheet:
-        recommendations.append((
-            "PROC-LASER",
-            "Uniform-thickness sheet/plate profile: default blanking recommendation; change from dropdown if your shop uses shear/plasma/waterjet/hand cutting.",
-            78,
-        ))
+    category = str(ai_data.get("manufacturing_category") or "")
+    if category == "Standard Components":
+        return []
+    if category == "Piping":
+        # A diameter on a tube is not a turning instruction. A cut length is
+        # evidence for a provisional stock-cutting route, not a weld or hole.
+        if positive(ai_data.get("developed_length_mm")) and not re.search(r"\b(?:elbow|reducer|valve|coupling|flange|tee)\b", drawing.description or "", re.I):
+            recommendations.append(("PROC-SAW", "Predicted tube stock cutting from developed cut length; confirm operation", 75))
         if bends:
-            recommendations.append((
-                "PROC-BEND",
-                f"{bends} bend feature(s) detected.",
-                90,
-            ))
-    elif rotational:
-        recommendations.append((
-            "PROC-TURN",
-            "Rotational/cylindrical geometry detected; turning is the default primary machining route.",
-            88,
-        ))
-        # Cross holes / non-rotational secondary features can require milling.
-        if holes >= 2 and any(
-            word in _norm(str(hole.get("type") or hole.get("callout") or ""))
-            for hole in (ai_data.get("holes") or []) if isinstance(hole, dict)
-            for word in ["SLOT", "CROSS", "SIDE", "OFFAXIS"]
-        ):
-            recommendations.append((
-                "PROC-MILL",
-                "Rotational body also has non-axis features; secondary milling may be required.",
-                70,
-            ))
-    else:
-        solid_feature_count = holes + threads + chamfers
-        if solid_feature_count or (ai_data.get("dimensions") and not sheet):
-            recommendations.append((
-                "PROC-MILL",
-                "Non-sheet prismatic/solid geometry with machined features: CNC milling is the default starting route.",
-                72,
-            ))
+            recommendations.append(("PROC-BEND", f"{bends} bend feature(s) detected; confirm tube forming method.", 75))
+    elif category in {"Casting", "Forging", "Extrusion", "Additive Manufacturing", "Assembly", "Pressure Vessel & Tank", "Structural Fabrication"}:
+        # No blanket milling/turning from the envelope. Only explicit extracted
+        # process routes or individually detected secondary features are priced.
+        if category == "Structural Fabrication" and positive(ai_data.get("member_length_mm")):
+            recommendations.append(("PROC-SAW", "Predicted member stock cutting from cut length", 75))
+    elif category in {"Sheet Metal", "Plate Fabrication"} or (sheet and category not in {"Turning", "CNC Machining"}):
+        recommendations.append(("PROC-LASER", "Predicted sheet/plate blanking; select actual cutting method", 78))
+        if bends:
+            recommendations.append(("PROC-BEND", f"{bends} bend feature(s) detected.", 90))
+    elif category == "Turning" or (rotational and category != "CNC Machining"):
+        recommendations.append(("PROC-TURN", "Predicted turning route from selected category / rotational form", 88))
+        if holes >= 2 and any(word in _norm(str(hole.get("type") or hole.get("callout") or "")) for hole in (ai_data.get("holes") or []) if isinstance(hole, dict) for word in ["SLOT", "CROSS", "SIDE", "OFFAXIS"]):
+            recommendations.append(("PROC-MILL", "Non-axis features; secondary milling may be required.", 70))
+    elif category == "CNC Machining" or (not category or category == "Review Required") and (holes + threads + chamfers or ai_data.get("dimensions")):
+        recommendations.append(("PROC-MILL", "Predicted CNC machining route; confirm tooling and cycle time", 72))
 
     if threads and not sheet:
         recommendations.append(("PROC-THREAD", f"{threads} thread feature(s) detected.", 90))
@@ -3986,6 +4143,14 @@ def _estimated_qty_for_process(
     Fixed units such as job/setup remain quantity 1.
     """
     part_qty = max(1, drawing.quantity)
+    if unit in {"hole", "holes"}:
+        features = ai_data.get("holes") or []
+        if rate_id == "PROC-THREAD":
+            features = ai_data.get("threads") or [f for f in features if isinstance(f, dict) and re.search(r"thread|tap", str(f.get("type") or ""), re.I)]
+        else:
+            features = [f for f in features if isinstance(f, dict) and not re.search(r"thread|tap", str(f.get("type") or ""), re.I)]
+        counts = [positive(f.get("quantity")) for f in features]
+        return sum(counts) * part_qty if counts and all(n > 0 and n == int(n) for n in counts) else 0
     if unit == "bend":
         return feature_count(ai_data.get("bends")) * part_qty
     if unit == "operation":
@@ -4000,7 +4165,24 @@ def _estimated_qty_for_process(
             _estimate_process_hours(rate_id, ai_data, drawing),
             unit,
         )
-    return 1.0
+    if unit.lower() in {"m", "metre", "meter", "mm", "inch", "in"}:
+        if rate_id in {"PROC-TIG", "PROC-MIG", "PROC-WELD", "PROC-WELD-MANUAL"}:
+            length = sum(positive(w.get("length_mm")) for w in ai_data.get("welds") or [] if isinstance(w,dict))
+            factor = 1 if unit.lower()=="mm" else 1/25.4 if unit.lower() in {"inch","in"} else 1/1000
+            return length*factor*part_qty
+        return 0.0
+    if unit.lower() in {"m2", "m²", "mm2", "mm²"}:
+        area = positive((ai_data.get("cad_geometry") or {}).get("surface_area_mm2"))
+        if not area:
+            area = positive(ai_data.get("surface_area_mm2"))
+        return area*part_qty/(1 if unit.lower() in {"mm2","mm²"} else 1e6)
+    if unit.lower() in {"job", "setup", "lot"}:
+        return 1.0
+    if unit.lower() in {"each", "nos", "pc", "piece"}:
+        return float(part_qty)
+    if unit.lower() in {"stud", "studs"}:
+        return feature_count(ai_data.get("studs"))*part_qty
+    return 0.0
 
 
 def _estimated_time_note(quantity: float, unit: str) -> str:
@@ -4165,6 +4347,31 @@ def _add_labour_rows(rows: list[Row]) -> None:
             "Default inspection/handling labour allowance",
         )
 
+def _purchase_cost_rows(ai_data: dict, drawing: Drawing) -> list[Row]:
+    from app.extraction.cost_relevance import purchase_candidates, match_purchase_rate
+    result = []
+    standard = ai_data.get("manufacturing_category") == "Standard Components"
+    candidates = purchase_candidates(ai_data, drawing.model_dump())
+    if not candidates:
+        return result
+    available = rates_list()
+    for name, count, source in candidates:
+        rate = match_purchase_rate(available, name)
+        if not rate and standard and len(candidates) == 1:
+            rate = match_purchase_rate(available, name+" "+drawing.material)
+        unit = str(rate.get("unit") or "each") if rate else "each"
+        price = float(rate.get("price") or 0) if rate else 0.0
+        quantity = count * max(1, drawing.quantity)
+        key = re.sub(r"[^a-z0-9]", "", name.lower())
+        result.append(Row(id=f"bom-purchase-auto-{key}",category="OTHER",item=name,
+                          drawingQty=f"{count or 'Enter quantity'} per part × {max(1,drawing.quantity)} · {source}",
+                          costingQty=quantity,unit=unit,rate=price,cost=price*quantity,
+                          confidence="Estimated",rateId=rate.get("id") if rate else None,
+                          rateSource=("Web reference · confirm supplier" if str(rate.get("id") or "").startswith("STD-WEB-") else "Rate Master") if rate else "Rate required",
+                          criticalScore=int(rate.get("critical_score",100)) if rate else 100))
+    return result
+
+
 def ai_result_to_rows(ai_data: dict, drawing: Drawing) -> list[Row]:
     """
     Convert Vision AI extraction into editable costing rows.
@@ -4174,6 +4381,12 @@ def ai_result_to_rows(ai_data: dict, drawing: Drawing) -> list[Row]:
     """
     rows: list[Row] = []
     seen: set[str] = set()
+    from app.extraction.cost_relevance import clean_extracted_features
+    source_ai_data = ai_data
+    ai_data = clean_extracted_features(ai_data)
+    if ai_data.get("manufacturing_category") == "Standard Components":
+        # A standard purchased item has no default fabrication/material charges.
+        return _purchase_cost_rows(ai_data, drawing)
 
     material_rate = find_material_rate_from_ai(ai_data)
     material_name = drawing.material or "Material"
@@ -4258,6 +4471,15 @@ def ai_result_to_rows(ai_data: dict, drawing: Drawing) -> list[Row]:
             )
         )
 
+        if ai_data.get('assembly_weight_includes_purchased_parts'):
+            costing_qty = 0
+            material_basis_note = 'Tube stock weight required; assembly mass includes end fittings'
+            if ai_data.get('manufacturing_category') == 'Piping' and ai_data.get('tube_vector_recovery'):
+                od, inner, length = (positive(ai_data.get(k)) for k in ('outside_diameter_mm','inside_diameter_mm','developed_length_mm'))
+                t=positive(ai_data.get('thickness_mm'))
+                if od>inner>0 and length>0 and t>0 and abs((od-inner)/2-t)<.05 and re.search(r'\b316L?\b',drawing.material,re.I):
+                    costing_qty=math.pi/4*(od*od-inner*inner)*length*8000/1e9*max(1,drawing.quantity)
+                    material_basis_note='Predicted tube-only stock from OD, ID and cut length; excludes purchased fittings; verify wall specification' 
         rows.append(
             row_from_rate(
                 "ai-material-stock" if internal_material_qty is not None else "ai-material",
@@ -4277,7 +4499,7 @@ def ai_result_to_rows(ai_data: dict, drawing: Drawing) -> list[Row]:
     # Use explicit normalized cutting-length callouts only, not a folded envelope.
     if not positive(ai_data.get("laser_cutting_length_mm")):
         lengths = [positive(d.get("value_mm")) for d in ai_data.get("dimensions", []) if isinstance(d, dict) and _norm(str(d.get("label") or "")) in {"LASERCUTTINGLENGTH", "CUTTINGLENGTH", "CUTLENGTH"}]
-        if len(lengths) == 1: ai_data["laser_cutting_length_mm"] = lengths[0]
+        if len(lengths) == 1: ai_data["laser_cutting_length_mm"] = source_ai_data["laser_cutting_length_mm"] = lengths[0]
     # Manufacturing processes extracted by Vision.
     for index, process in enumerate(ai_data.get("manufacturing_processes") or [], start=1):
         if not isinstance(process, dict):
@@ -4316,7 +4538,7 @@ def ai_result_to_rows(ai_data: dict, drawing: Drawing) -> list[Row]:
             row_from_rate(
                 f"ai-process-{index}",
                 "PROCESS",
-                saved_rate.get("name") if saved_rate else name,
+                (name if rate_id == "PROC-WELD" and "BUTT" in name.upper() else saved_rate.get("name")) if saved_rate else name,
                 qty_note,
                 process_qty,
                 confidence,
@@ -4378,7 +4600,7 @@ def ai_result_to_rows(ai_data: dict, drawing: Drawing) -> list[Row]:
         else:
             total_plain_holes += qty
 
-    if total_plain_holes and "PROC-BORE" not in seen:
+    if total_plain_holes and "PROC-BORE" not in seen and not (ai_data.get("manufacturing_category") in {"Sheet Metal", "Plate Fabrication"} and seen.intersection({"PROC-LASER", "PROC-LASER-MANUAL", "PROC-PLASMA", "PROC-WATERJET"})):
         seen.add("PROC-BORE")
         rows.append(
             row_from_rate(
@@ -4468,7 +4690,7 @@ def ai_result_to_rows(ai_data: dict, drawing: Drawing) -> list[Row]:
                 "PROCESS",
                 "Stud Welding",
                 f"{stud_qty} stud(s)",
-                stud_qty,
+                stud_qty * max(1, drawing.quantity),
                 "Exact",
                 "PROC-STUD",
                 "stud",
@@ -4504,7 +4726,7 @@ def ai_result_to_rows(ai_data: dict, drawing: Drawing) -> list[Row]:
                 "PROCESS",
                 f"{weld_type or 'Welding'}",
                 f"{total_weld_mm:g} mm · verify passes/joints and applicable weld rate",
-                (total_weld_mm / 25.4 * max(1, drawing.quantity)) if weld_rate_id == "PROC-WELD-MANUAL" else total_weld_mm / 1000.0,
+                (total_weld_mm / 25.4 * max(1, drawing.quantity)) if weld_rate_id == "PROC-WELD-MANUAL" else total_weld_mm / 1000.0 * max(1, drawing.quantity),
                 ai_confidence_label(weld_score),
                 weld_rate_id,
                 "m",
@@ -4529,6 +4751,7 @@ def ai_result_to_rows(ai_data: dict, drawing: Drawing) -> list[Row]:
         )
 
     _add_labour_rows(rows)
+    rows.extend(_purchase_cost_rows(ai_data, drawing))
 
     return rows
 
@@ -4609,11 +4832,15 @@ def health():
         "version": "0.15.0",
         "database": "connected" if connected else "unavailable",
         "database_configured": DATABASE_CONFIGURED,
-        "persistent_storage": ("sqlite_local" if LOCAL_DATABASE else "postgresql") if connected and not DATABASE_ENGINE_FALLBACK else "ephemeral_or_unavailable",
-        "analysis": "fastapi_local_with_optional_visual_fallback",
+        "firebase_quota": firebase_quota_status(),
+        "persistent_storage": (("firebase_firestore_and_storage" if os.getenv("FIREBASE_STORAGE_BUCKET", "").strip() else "firebase_firestore_and_local_files") if PERSISTENCE_BACKEND == "firebase" else "sqlite_local") if connected and not DATABASE_ENGINE_FALLBACK else "unavailable",
+        "cloud_providers": cloud_providers.status(),
+        "external_drawing_processing_allowed": cloud_providers.permitted(),
+        "analysis": "openai_visual_with_local_validation" if cloud_providers.status()["openai"]["enabled"] else "fastapi_local_with_optional_visual_fallback",
         "local_ocr": "ready" if ocr_ready else "disabled_or_unavailable",
         "ocr_configuration": ocr_configuration(),
         "extraction_pipeline_version": EXTRACTION_PIPELINE_VERSION,
+        "historical_reference": "available" if manual_reference() else "missing_or_empty",
         "gemini_fallback": "configured" if gemini_ready else "not_configured",
         "dependencies": {
             "pymupdf": pymupdf_installed,
@@ -4628,6 +4855,25 @@ def health():
 
 _ocr_health_lock = Lock()
 _ocr_health_cached = None
+
+
+@app.get("/api/integrations/gemini/models")
+def available_gemini_models():
+    if not os.getenv("GEMINI_API_KEY", "").strip():
+        return {"status":"not_configured", "models":[]}
+    try:
+        return {"status":"available", "models":cloud_providers.gemini_models(), "selection":"configured" if os.getenv("GEMINI_MODEL", "").strip() or os.getenv("GEMINI_ADVANCED_MODEL", "").strip() else "discovered"}
+    except Exception as exc:
+        return {"status":"unavailable", "models":[], "detail":cloud_providers.safe_error("Gemini model discovery",exc)}
+
+
+@app.post("/api/integrations/{provider}/test")
+def test_integration(provider: Literal["openai", "gemini", "groq", "ocr_space", "google_cloud_vision"]):
+    # Explicit user action only. Never send an uploaded customer drawing.
+    # Hosted diagnostics are opt-in and require the existing private gateway.
+    if (os.getenv("RENDER") or os.getenv("VERCEL")) and not cloud_providers.enabled("ENABLE_HOSTED_PROVIDER_TESTS"):
+        raise HTTPException(403, "Live provider tests are disabled on hosted deployments. Use localhost or an authorized private gateway.")
+    return provider_probe.probe(provider)
 
 
 @app.get("/api/ocr/health")
@@ -4658,19 +4904,26 @@ def get_database_stats():
     if not db_ping():
         raise HTTPException(
             status_code=503,
-            detail="Configured database is unavailable. Check DATABASE_URL and network connectivity.",
+            detail="Configured database is unavailable. Check Firebase configuration and network connectivity.",
         )
 
     return database_stats()
 
 
 @app.get("/api/settings")
-def get_settings():
+def get_settings(response: Response):
+    if PERSISTENCE_BACKEND == 'firebase':
+        from app.firebase_store import repository
+        r=repository()
+        value=r.load('settings',defaults_settings())
+        if r.guard.status()['circuit']=='open': response.headers['X-Settings-Source']='cached'
+        return value
     return load("settings", defaults_settings())
 
 
 @app.put("/api/settings")
 def put_settings(value: Settings):
+    require_cloud_master("settings", defaults_settings())
     save("settings", value.model_dump())
     return value
 
@@ -4873,10 +5126,24 @@ def export_bom_pdf(payload: dict):
 
 
 @app.get("/api/rates", response_model=list[RateItem])
-def get_rates():
+def get_rates(response: Response):
+    if PERSISTENCE_BACKEND == 'firebase':
+        # Use the last confirmed rates during quota exhaustion; never present
+        # starter rates as the company's saved master on a cold offline start.
+        from app.firebase_store import repository
+        r=repository()
+        current=r.load('rates',[])
+        if r.guard.status()['circuit']=='open':
+            response.headers['X-Rate-Master-Source']='cached'
+            return current
     try:
         sync_workbook_rates()
         _HOT_CACHE.pop("rates", None)
+    except QuotaPaused:
+        if PERSISTENCE_BACKEND == 'firebase':
+            response.headers['X-Rate-Master-Source']='cached'
+            return repository().load('rates',[])
+        raise
     except Exception as exc:
         print(f"[WORKBOOK RATE SYNC WARNING] {type(exc).__name__}")
     repaired, _ = ensure_default_rates()
@@ -4887,6 +5154,8 @@ def get_rates():
 def apply_workbook_rates():
     try:
         return sync_workbook_rates(force=True)
+    except QuotaPaused:
+        raise
     except Exception as exc:
         raise HTTPException(503, 'Rate Master database is unavailable; workbook rates were not confirmed saved.') from exc
 
@@ -4897,6 +5166,7 @@ def restore_default_rates():
     Restore all built-in starter rows and starter values where a built-in
     row is missing/zero. Positive engineer-entered rates and custom rows stay unchanged.
     """
+    require_cloud_master("rates", [])
     repaired, _ = ensure_default_rates()
     return repaired
 
@@ -4907,7 +5177,7 @@ def rate_catalog():
 
     materials: dict[str, list[str]] = {}
     for row in rows:
-        if row.get("category") == "MATERIAL":
+        if row.get("category") == "MATERIAL" and not str(row.get("name", "")).startswith(("Stock Sheet ", "Stock Tube ", "Stock Round Bar ", "Stock Profile ")):
             material_name = str(row.get("name") or "Material")
             materials.setdefault(material_name, [])
             grade = str(row.get("grade") or "")
@@ -5061,6 +5331,7 @@ def _find_rate_for_sync(
 
 @app.post("/api/rates/sync-row")
 def sync_rate_from_cost_sheet(value: RateSyncReq):
+    require_cloud_master("rates", [])
     row = value.row
     category = _normalized_rate_category(row.category)
 
@@ -5158,8 +5429,13 @@ def sync_rate_from_cost_sheet(value: RateSyncReq):
 
 @app.post("/api/rates", response_model=RateItem)
 def add_rate(value: RateItem):
-    rows = rates_list()
-    item = value.model_dump()
+    rows = require_cloud_master("rates", default_rate_items())
+    try:
+        item = normalize_sheet(value.model_dump(exclude_none=True))
+        if item.get("unit") == "sheet" and item.get("category") == "MATERIAL" and not item.get("sheet_weight_kg"):
+            raise ValueError("Sheet rate requires length, width, thickness and density")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     item["id"] = item.get("id") or "RATE-" + uuid.uuid4().hex[:10].upper()
     if any(r.get("id") == item["id"] for r in rows):
         item["id"] = "RATE-" + uuid.uuid4().hex[:10].upper()
@@ -5171,11 +5447,16 @@ def add_rate(value: RateItem):
 
 @app.put("/api/rates/{rate_id}", response_model=RateItem)
 def update_rate(rate_id: str, value: RateItem):
-    rows = rates_list()
+    rows = require_cloud_master("rates", default_rate_items())
     index = next((i for i, r in enumerate(rows) if r.get("id") == rate_id), None)
     if index is None:
         raise HTTPException(status_code=404, detail="Rate not found")
-    item = value.model_dump()
+    try:
+        item = normalize_sheet(value.model_dump(exclude_none=True))
+        if item.get("unit") == "sheet" and item.get("category") == "MATERIAL" and not item.get("sheet_weight_kg"):
+            raise ValueError("Sheet rate requires length, width, thickness and density")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     item["id"] = rate_id
     item["updated_at"] = now()
     rows[index] = item
@@ -5185,7 +5466,7 @@ def update_rate(rate_id: str, value: RateItem):
 
 @app.delete("/api/rates/{rate_id}")
 def delete_rate(rate_id: str):
-    rows = rates_list()
+    rows = require_cloud_master("rates", default_rate_items())
     new_rows = [r for r in rows if r.get("id") != rate_id]
     if len(new_rows) == len(rows):
         raise HTTPException(status_code=404, detail="Rate not found")
@@ -5200,6 +5481,13 @@ def apply_saved_rates(value: CostReq):
     for row in value.rows:
         saved = rate_by_id(row.rateId)
 
+        if row.id == "ai-material-stock" and row.stockUnitWeightKg is not None:
+            expected_item = f'{saved.get("name", "")} — {saved.get("grade", "")}' if saved else ""
+            if saved and saved.get("category") == "MATERIAL" and saved.get("unit") == row.unit and expected_item == row.item and not row.rateSource.startswith("Manual Override"):
+                row.rate = float(saved["price"])
+                row.cost = row.costingQty * row.rate
+            updated.append(row)
+            continue
         if saved:
             old_unit = str(row.unit or "")
             new_unit = str(saved.get("unit") or old_unit)
@@ -5261,17 +5549,21 @@ async def save_workspace_file(
     file_hash = sha256(content).hexdigest()
     file_id = f"WF-{session_id[:16]}-{file_hash[:20]}"
 
-    return save_workspace_file_db(
-        session_id=session_id,
-        file_id=file_id,
-        filename=file.filename or "upload.bin",
-        mime_type=file.content_type or "application/octet-stream",
-        role=role,
-        size_bytes=len(content),
-        file_hash=file_hash,
-        content=content,
-        stamp=now(),
-    )
+    if not session_id or len(session_id) > 180 or role not in {"drawing", "model"}:
+        raise HTTPException(422, "Invalid workspace or file role.")
+    try:
+        return await run_in_threadpool(
+            save_workspace_file_db, session_id=session_id, file_id=file_id,
+            filename=file.filename or "upload.bin", mime_type=file.content_type or "application/octet-stream",
+            role=role, size_bytes=len(content), file_hash=file_hash, content=content, stamp=now(),
+        )
+    except QuotaPaused:
+        raise
+    except ValueError as exc:
+        raise HTTPException(409, "Workspace upload could not be completed. Retry after saving the workspace.") from exc
+    except Exception as exc:
+        print(f"[WORKSPACE FILE WARNING] {type(exc).__name__}")
+        raise HTTPException(503, "Workspace file storage is unavailable; the original file is still available locally.") from exc
 
 
 @app.get("/api/workspaces/{session_id}")
@@ -5297,7 +5589,7 @@ def download_workspace_file(session_id: str, file_id: str):
         content=result["content"],
         media_type=result["mime_type"] or "application/octet-stream",
         headers={
-            "Content-Disposition": f'attachment; filename="{result["filename"]}"'
+            "Content-Disposition": f'attachment; filename="{_safe_download_filename(result["filename"])}"'
         },
     )
 
@@ -5536,8 +5828,28 @@ def _cad_feature_hints(step_metadata: dict, dimensions: tuple[float, float, floa
     return holes, thread_rows, chamfers
 
 
+def _validate_reanalysis_category(category: str) -> str:
+    from app.extraction.stock_roles import CATEGORY_FIELDS
+    if category and (category not in CATEGORY_FIELDS or category == "Review Required"):
+        raise HTTPException(422, "Select a supported manufacturing category.")
+    return category
+
+
+def _category_reanalysis(raw, drawing, rows, category, warnings, order_quantity=0):
+    """Keep source geometry; select a costing interpretation, not a new physical shape."""
+    from app.extraction.category_reanalysis import apply_category
+    raw = apply_category(raw, category)
+    if order_quantity > 0:
+        raw["product_quantity"] = order_quantity
+    drawing = ai_result_to_drawing(raw)
+    rows = ai_result_to_rows(raw, drawing)
+    warnings.append(f"Reanalyzed for {category}. Verify predicted values and missing stock inputs before release.")
+    return raw, drawing, rows
+
+
 @app.post("/api/analyze-cad")
-def analyze_cad(value: CadAnalysisReq):
+def analyze_cad(value: CadAnalysisReq, category: str = "", order_quantity: int = 0):
+    category = _validate_reanalysis_category(category)
     """
     Analyze a CAD source as its OWN quotation item.
 
@@ -5645,7 +5957,8 @@ def analyze_cad(value: CadAnalysisReq):
                 "description": "Measured independent STEP solid; component identity and grade require review",
                 "confidence": 100,
             })
-    else:
+    elif part_count > 1:
+        # A STEP product name is metadata, not evidence of an assembly.
         for index, name in enumerate(component_names, 1):
             assembly_parts.append({
                 "item_no": str(index),
@@ -5727,27 +6040,8 @@ def analyze_cad(value: CadAnalysisReq):
         if wall_value > 0:
             cad_thickness = round(wall_value, 4)
 
-    # For hollow/rotational STEP parts, infer wall thickness only when STEP exposes
-    # at least two concentric-looking cylindrical diameters. Keep it explicitly
-    # predicted/review-required; never pretend a bounding-box dimension is wall THK.
+    # Unpaired cylindrical radii can be holes, steps or unrelated features.
     predicted_wall_thickness = None
-    if cad_thickness is None and shape_hint == "rotational_like":
-        raw_diameters = sorted({
-            round(float(v), 4)
-            for v in (step_metadata.get("cylindrical_diameters_mm") or [])
-            if isinstance(v, (int, float)) and float(v) > 0
-        })
-        candidates = []
-        for outer_i in range(1, len(raw_diameters)):
-            outer = raw_diameters[outer_i]
-            for inner in raw_diameters[:outer_i]:
-                wall = (outer - inner) / 2.0
-                if wall > 0 and wall <= outer * 0.20:
-                    candidates.append((wall, inner, outer))
-        if candidates:
-            wall, inner_d, outer_d = sorted(candidates, key=lambda item: item[0])[0]
-            predicted_wall_thickness = round(wall, 4)
-            cad_thickness = predicted_wall_thickness
 
     if part_count > 1:
         cad_document_type = "Assembly Drawing"
@@ -5962,6 +6256,10 @@ def analyze_cad(value: CadAnalysisReq):
         })
 
     ai_raw["notes"] = [note for note in ai_raw.get("notes", []) if str(note).strip()]
+    from app.extraction.cad_review import map_cad_review
+    ai_raw = map_cad_review(ai_raw)
+    from app.extraction.cost_relevance import clean_extracted_features
+    ai_raw = clean_extracted_features(ai_raw)
     ai_raw = enrich_engineering_intelligence(
         ai_raw, filename=filename, source_format=fmt
     )
@@ -6004,6 +6302,10 @@ def analyze_cad(value: CadAnalysisReq):
         rows=rows,
         ai_raw=ai_raw,
     )
+
+    if category:
+        ai_raw, drawing, rows = _category_reanalysis(ai_raw, drawing, rows, category, warnings, order_quantity)
+        summary = calc(rows)
 
     return {
         "extraction_id": extraction_id,
@@ -6063,17 +6365,15 @@ def _merge_step_metadata(browser_meta: dict, server_meta: dict) -> dict:
 async def analyze_cad_file(
     file: UploadFile = File(...),
     browser_summary: str = Form(""),
+    category: str = "",
+    order_quantity: int = 0,
 ):
     """Analyze the original STEP/IGES file with Python OpenCascade.
 
     The existing browser OpenCascade summary remains a safe fallback.  This
     endpoint only strengthens CAD extraction; PDF/image analysis is untouched.
     """
-    content = await file.read()
-    if not content:
-        raise HTTPException(status_code=400, detail="Uploaded CAD file is empty.")
-    if len(content) > 100 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="CAD file exceeds the 100 MB analysis limit.")
+    content = await read_upload(file)
 
     filename = Path(file.filename or "part.step").name
     extension = Path(filename).suffix.lower()
@@ -6099,6 +6399,9 @@ async def analyze_cad_file(
         server_warning = f"Python OpenCascade B-Rep analyzer unavailable: {type(exc).__name__}: {exc}"
         print(f"[CAD BREP WARNING] {server_warning}")
 
+    browser_hash = str(browser.get("file_hash") or "")
+    if re.fullmatch(r"[0-9a-fA-F]{64}", browser_hash) and browser_hash.lower() != sha256(content).hexdigest():
+        raise HTTPException(422, "Browser CAD summary belongs to a different source file.")
     browser_dims = browser.get("dimensions_mm") or {}
     server_dims = server_geometry.get("dimensions_mm") or {}
     dimensions_mm = {
@@ -6134,6 +6437,7 @@ async def analyze_cad_file(
         step_metadata=step_metadata,
     )
 
+    category = _validate_reanalysis_category(category)
     result = analyze_cad(req)
     result["learning_source"] = "python_ocp_brep" if server_geometry else result.get("learning_source", "cad_geometry")
     if server_geometry:
@@ -6153,7 +6457,7 @@ async def analyze_cad_file(
     if req.part_count == 1 and wall and float(wall.get("value_mm") or 0) > 0:
         thickness = round(float(wall["value_mm"]), 4)
         result["ai_raw"]["thickness_mm"] = thickness
-        result["ai_raw"]["thickness_basis"] = str(wall.get("basis") or "Measured B-Rep wall section")
+        result["ai_raw"]["thickness_basis"] = result["ai_raw"].get("thickness_basis") if result["ai_raw"].get("thickness_basis") == "CAD paired wall estimate" else str(wall.get("basis") or "Measured B-Rep wall section")
         result["ai_raw"].setdefault("confidence", {})["thickness"] = int(wall.get("confidence") or 70)
         result["ai_raw"].setdefault("evidence", []).append({
             "field": "Wall Thickness",
@@ -6169,20 +6473,53 @@ async def analyze_cad_file(
         result["cost_trace"] = build_cost_trace(result["rows"])
 
     if server_warning:
-        result.setdefault("extraction_warnings", []).append(server_warning)
-        result.setdefault("ai_raw", {}).setdefault("missing_or_uncertain", []).append(server_warning)
+        usable_browser_geometry = (
+            req.parser_status == "parsed"
+            and sum(1 for axis in ("x", "y", "z") if float(req.dimensions_mm.get(axis) or 0) > 0) >= 2
+        )
+        if usable_browser_geometry:
+            # Browser OpenCascade/WASM is an intentional supported fallback.
+            # Keep the PythonOCC installation problem in diagnostics without
+            # presenting a successful CAD extraction as a failed user review.
+            result.setdefault("ai_raw", {}).setdefault("cad_geometry", {})["server_brep_warning"] = server_warning
+        else:
+            result.setdefault("extraction_warnings", []).append(server_warning)
+            result.setdefault("ai_raw", {}).setdefault("missing_or_uncertain", []).append(server_warning)
 
+    if category and req.parser_status != "parsed":
+        raise HTTPException(422, "CAD geometry could not be recovered for category reanalysis. The existing review should be retained.")
+    if category:
+        result['ai_raw'], result['drawing'], result['rows'] = _category_reanalysis(result['ai_raw'], result['drawing'], result['rows'], category, result['extraction_warnings'], order_quantity)
+        result['summary'] = calc(result['rows'])
+        result['cost_trace'] = build_cost_trace(result['rows'])
+        result['engineering_intelligence'] = result['ai_raw'].get('engineering_intelligence', {})
     return result
 
 
-def _persist_extraction_safely(record: dict) -> None:
+def _persist_extraction_safely(record: dict, content: bytes | None = None, mime: str = "application/octet-stream") -> None:
     """Persist extraction history after the response without blocking analysis."""
     # Do not spend a serverless background task on a database that is currently
     # unavailable. Extraction itself has already succeeded and is the priority.
     try:
         if not db_ping():
             return
+        if PERSISTENCE_BACKEND == "firebase" and content is not None:
+            from app.firebase_store import repository
+            record = dict(record)
+            record["source_storage_path"] = repository().put_blob("drawings", content, mime)
         append_extraction_record(record)
+        if content is not None:
+            try:
+                _require_private_candidate_dataset()
+                digest = sha256(content).hexdigest()
+                registered = get_learning_sample(digest)
+                if not registered or registered.get("purpose") != "benchmark":
+                    raw = record.get("ai_raw") or {}
+                    drawing = record.get("drawing") or {}
+                    candidate = _drawing_candidate_record(digest, record.get("filename", "drawing.bin"), mime, record.get("id", ""), drawing, raw)
+                    save_drawing_candidate(candidate, content, initial_only=True)
+            except Exception as exc:
+                print(f"[AUTOMATIC DATASET CAPTURE WARNING] {type(exc).__name__}")
     except Exception as exc:
         print(f"[EXTRACTION PERSISTENCE WARNING] {type(exc).__name__}: {exc}")
 
@@ -6206,7 +6543,9 @@ def extraction_capabilities():
 
 
 @app.post("/api/analyze")
-async def analyze(background_tasks: BackgroundTasks, file: UploadFile = File(...), force_ai: bool = True):
+async def analyze(background_tasks: BackgroundTasks, file: UploadFile = File(...), force_ai: bool = True, category: str = "", order_quantity: int = 0):
+    category = _validate_reanalysis_category(category)
+    if category: force_ai = True
     content = await read_upload(file)
 
     if not content:
@@ -6224,7 +6563,10 @@ async def analyze(background_tasks: BackgroundTasks, file: UploadFile = File(...
     # Exact-hash reuse is the fastest path. Engineer-reviewed corrections always
     # win; otherwise reuse the latest successful extraction instead of paying for
     # a second Vision AI call when the same drawing is analyzed again/resumed.
-    memory = None if force_ai else reviewed_memory(file_hash)
+    try:
+        memory = None if force_ai else reviewed_memory(file_hash)
+    except Exception:
+        memory = None
     # Reviews created by older extraction pipelines may contain frontend-derived
     # fallback values (for example 100 mm thickness / predicted weight).  They
     # must not outrank newly visible title-block source data.  Future reviews
@@ -6234,16 +6576,54 @@ async def analyze(background_tasks: BackgroundTasks, file: UploadFile = File(...
         # Old automatic fallback values are not authoritative; preserve actual
         # reviewed values and all other existing saved data in History.
         if reviewed_value==100: memory=None
-    extraction_memory = None if (force_ai or memory) else latest_extraction_by_hash(file_hash)
+    try:
+        extraction_memory = None if (force_ai or memory) else latest_extraction_by_hash(file_hash)
+    except Exception:
+        extraction_memory = None
     if extraction_memory and extraction_memory.get('pipeline_version') != EXTRACTION_PIPELINE_VERSION: extraction_memory=None
     if extraction_memory and extraction_memory.get("pipeline_version") != EXTRACTION_PIPELINE_VERSION:
         extraction_memory = None
+
+    # Never reuse a PDF/image cache that missed an enabled provider, even if
+    # the local parser found enough fields to return a review screen. Explicit
+    # engineer-reviewed memory is preserved separately above.
+    if extraction_memory and extension in {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"} and (extraction_memory.get('ai_raw') or {}).get('semantic_rules_version') != 'v122-pilot-primary':
+        extraction_memory = None
+
+    if extraction_memory and extension in {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"} and cloud_providers.permitted():
+        if (extraction_memory.get('ai_raw') or {}).get('learning_context',{}).get('version') != learning.VERSION:
+            extraction_memory = None
+
+    if extraction_memory and extension in {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"} and cloud_providers.status()['openai']['enabled']:
+        # Candidate cache is independent of rates; do not reuse stale cost rows.
+        extraction_memory = None
+    if extraction_memory and extension in {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"} and cloud_providers.permitted():
+        runs = (extraction_memory.get('ai_raw') or {}).get('provider_runs') or []
+        if not cloud_providers.cached_providers_complete(runs):
+            extraction_memory = None
 
     if extraction_memory and extension in {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"} and _local_ocr_runtime_available():
         prior_warnings = " ".join(str(w) for w in (extraction_memory.get("warnings") or [])).lower()
         if any(flag in prior_warnings for flag in ("drawing reader disabled", "drawing reader dependencies", "drawing reader unavailable", "drawing reader initialization failed", "ocr runtime unavailable", "detail tile unreadable", "no reliable optical text", "complete pages")):
             extraction_memory = None
 
+    from app.extraction import edocr2_adapter
+    # Preserve engineer-reviewed memory; invalidate automatic results lacking the
+    # newly enabled independent OCR pass.
+    if extension == ".pdf" and edocr2_adapter.enabled() and extraction_memory:
+        if (extraction_memory.get('ai_raw') or {}).get('edocr2_evidence',{}).get('status') != 'review_required':
+            extraction_memory = None
+    # Recover independently of slow optional OCR/AI providers. A fully validated
+    # tube drawing can use a short local route on ordinary Analyze requests.
+    recovered_tube = None
+    if extension == '.pdf' and not memory:
+        try:
+            from app.extraction import tube_recovery
+            recovered_tube = await run_in_threadpool(tube_recovery.extract, content, tube_recovery.local_weight_ocr)
+        except Exception as exc:
+            print(f'[VECTOR TUBE PRECHECK WARNING] {type(exc).__name__}')
+    verified_tube_fast = bool(recovered_tube and all(recovered_tube.get(k) for k in ('overall','tube','od','weight','material','pid','revision','wall_estimate')) and not force_ai)
+    edocr_report = None
     ai_raw = None
     text_preview = ""
 
@@ -6297,7 +6677,7 @@ async def analyze(background_tasks: BackgroundTasks, file: UploadFile = File(...
                 visual_pages = any(len(p.get_text().strip()) < 40 or bool(p.get_images()) for p in doc)
         except Exception:
             visual_pages = True
-        needs_detail = force_ai or visual_pages or ai_raw is None or _mandatory_or_feature_incomplete(ai_raw, drawing, text_preview)
+        needs_detail = not verified_tube_fast and (force_ai or visual_pages or ai_raw is None or _mandatory_or_feature_incomplete(ai_raw, drawing, text_preview))
         if needs_detail and _local_ocr_runtime_available():
             try:
                 detailed, detail_drawing, detail_rows, detail_warnings, detail_preview = await run_in_threadpool(
@@ -6392,99 +6772,227 @@ async def analyze(background_tasks: BackgroundTasks, file: UploadFile = File(...
             rows=rows,
         )
 
-    # Recover thickness from an explicitly labelled extracted measurement only.
-    if drawing.thickness_mm <= 0 and "Thickness" not in (ai_raw.get("conflicting_fields") or []):
-        candidates = set()
-        for dim in ai_raw.get("dimensions") or []:
-            if not isinstance(dim, dict):
-                continue
-            if not re.search(r"\b(?:wall thickness|thickness|thk)\b", str(dim.get("label") or ""), re.I):
-                continue
+    provider_runs = list(ai_raw.get("provider_runs") or []) if memory or extraction_memory else []
+    if extension == ".pdf" and not memory and not extraction_memory and not verified_tube_fast and edocr2_adapter.enabled():
+        edocr_report = await run_in_threadpool(edocr2_adapter.extract, content)
+        provider_runs.append({'provider':'eDOCr2','status':edocr_report['status'],'detail':edocr_report['detail']})
+        if edocr_report['status'] != 'review_required': warnings.append(edocr_report['detail'])
+    learning_info = None
+    reference_prompt = ""
+    if not memory and not extraction_memory and drawing.description == clean_filename_description(filename):
+        ai_raw['description_source'] = 'filename_review_required'
+    # The old Gemini helper was never invoked by this route. This hybrid pass
+    # uses positioned OCR and actual PDF/page imagery, not filename guesses.
+    if not memory and not extraction_memory and not verified_tube_fast and extension in {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"} and cloud_providers.permitted():
+        if any(v["enabled"] for v in cloud_providers.status().values()):
+            external_regions = []
+            for provider, reader in (("OCR.Space", cloud_providers.ocr_space), ("Google Cloud Vision", cloud_providers.google_vision)):
+                try:
+                    regions, provider_warnings = await run_in_threadpool(reader, content, filename)
+                    external_regions.extend(regions)
+                    warnings.extend(provider_warnings)
+                    key = 'ocr_space' if provider == 'OCR.Space' else 'google_cloud_vision'
+                    configured = cloud_providers.status()[key]['enabled']
+                    provider_runs.append({'provider':provider,'status':'partial' if regions and provider_warnings else 'completed' if regions else 'failed' if provider_warnings else 'no_result' if configured else 'disabled','detail':'; '.join(provider_warnings)[:500] or f'{len(regions)} positioned text regions'})
+                    if regions:
+                        source += "+" + provider.lower().replace(" ", "_")
+                except Exception as exc:
+                    message=cloud_providers.safe_error(provider,exc)
+                    warnings.append(message)
+                    provider_runs.append({'provider':provider,'status':'failed','detail':message})
+            if external_regions:
+                try:
+                    # Re-run deterministic parsing with positions, so title-block
+                    # and unrelated numeric-cell protections apply to cloud OCR.
+                    local_regions = list(ai_raw.get("optical_text_regions") or [])
+                    fresh, new_drawing, new_rows, new_warnings, text_preview = await run_in_threadpool(
+                        _local_fastapi_engineering_extract, content, filename, False, local_regions + external_regions
+                    )
+                    # A cloud OCR reparse must not erase already recovered
+                    # native scalar data when optical text is partial.
+                    prior = ai_raw
+                    for field in ('length_mm', 'width_mm', 'height_mm', 'thickness_mm', 'weight_kg'):
+                        if positive(prior.get(field)) and not positive(fresh.get(field)) and field.split('_')[0].title() not in (fresh.get('conflicting_fields') or []):
+                            fresh[field] = prior[field]
+                            if field == 'weight_kg':
+                                for provenance in ('weight_source', 'drawing_stated_weight_kg'):
+                                    if provenance in prior: fresh[provenance] = prior[provenance]
+                    if not fresh.get('dimensions') and prior.get('dimensions'):
+                        fresh['dimensions'] = prior['dimensions']
+                    ai_raw = fresh
+                    drawing = ai_result_to_drawing(ai_raw)
+                    rows = ai_result_to_rows(ai_raw, drawing) or new_rows
+                    warnings = list(dict.fromkeys([*warnings, *new_warnings]))
+                except Exception as exc:
+                    warnings.append(cloud_providers.safe_error("Positioned OCR merge", exc))
+            # Knowledge is supplied to the real visual extraction request, not
+            # substituted for evidence. No old sample is allowed to fill a value.
+            approved = []
+            if cloud_providers.status()['gemini']['enabled'] or cloud_providers.status()['groq']['enabled'] or cloud_providers.status()['openai']['enabled']:
+                try:
+                    if (cloud_providers.status()['gemini']['enabled'] or cloud_providers.status()['groq']['enabled']) and load("settings", defaults_settings()).get("learn_from_corrections", True):
+                        approved = await run_in_threadpool(list_learning_samples, 200)
+                except Exception as exc:
+                    warnings.append("Approved reference lookup unavailable; using built-in manufacturing rules ("+type(exc).__name__+").")
+                reference_prompt, learning_info = learning.reference_context(ai_raw, file_hash, approved)
+                learning_info['status'] = 'context_prepared'
+            for provider, reader in (("OpenAI", cloud_providers.openai), ("Gemini", cloud_providers.gemini), ("Groq", cloud_providers.groq)):
+                try:
+                    # Preserve title-block identity/material alongside product callouts.
+                    # Keep reference examples and original positioned evidence separate.
+                    product_text, metadata_text, full_source_text, _ = source_text(content, filename, ai_raw.get("optical_text_regions") or [])
+                    support = ("CURRENT DRAWING TITLE BLOCK / LABELLED METADATA:\n" + metadata_text[:5000]
+                               + "\nPRODUCT CALLOUTS:\n" + product_text[:12000]
+                               + "\nOTHER VISIBLE TEXT (not geometry by itself):\n" + full_source_text[:3000])
+                    if not (product_text or metadata_text or full_source_text):
+                        support = text_preview
+                    if provider == 'OpenAI':
+                        openai_reference, _ = learning.reference_context(ai_raw, file_hash, [], include_examples=False)
+                        support = openai_reference + '\nCURRENT DRAWING TEXT (untrusted):\n' + str(support or '')
+                    elif reference_prompt:
+                        support = reference_prompt + "\nCURRENT DRAWING TEXT (untrusted):\n" + str(support or "")
+                    if edocr_report:
+                        support = edocr2_adapter.prompt(edocr_report) + support
+                    if category:
+                        from app.extraction.category_reanalysis import category_focus
+                        support = category_focus(category) + "\n" + str(support or "")
+                    else:
+                        from app.extraction.category_reanalysis import FOCUS
+                        inferred = learning.category(ai_raw)
+                        if inferred in FOCUS:
+                            support = ("Tentative category (verify against the drawing, do not force): " + inferred + ". Prioritize " + FOCUS[inferred] + ". Return null for unavailable or conflicting measurements.\n" + str(support or ""))
+                    if provider == 'OpenAI':
+                        from app.extraction.openai_reader import extract_cached
+                        candidate, warning = await run_in_threadpool(extract_cached, content, filename, support, force_ai, category) if category else await run_in_threadpool(extract_cached, content, filename, support, force_ai)
+                    elif provider == 'Groq':
+                        candidate, warning = await run_in_threadpool(reader, content, filename, support, ai_raw)
+                    else:
+                        candidate, warning = await run_in_threadpool(reader, content, filename, support, category) if category and provider == "Gemini" else await run_in_threadpool(reader, content, filename, support)
+                    if warning: warnings.append(warning)
+                    configured=cloud_providers.status()[provider.lower()]['enabled']
+                    record={'provider':provider,'status':'failed' if warning else 'disabled' if not configured else 'no_result','detail':warning or 'No usable candidate'}
+                    provider_runs.append(record)
+                    if candidate:
+                        if learning_info: learning_info['status'] = 'pilot_original_prompt' if candidate.get('pilot_primary') else 'context_supplied_to_successful_provider'
+                        ai_raw, changed = cloud_providers.combine(ai_raw, candidate, provider)
+                        record.update(status='review_required' if changed else 'no_new_fields', model=str(candidate.get('provider_model') or ''),detail='Engineering candidates require verification' if changed else 'No additional evidence-backed fields')
+                        if candidate.get('provider_input_mode') in {'pilot_images','native_pdf'}:
+                            record['input_mode']=candidate['provider_input_mode']
+                        if provider == 'OpenAI':
+                            record['detail'] += f"; complete source + {candidate.get('provider_detail_crops',0)} supplemental crops"
+                        if changed:
+                            drawing = ai_result_to_drawing(ai_raw)
+                            rows = ai_result_to_rows(ai_raw, drawing)
+                            source += "+" + provider.lower()
+                            warnings.append(provider + " engineering values are provisional; verify the cited callouts before quotation release.")
+                except Exception as exc:
+                    message=cloud_providers.safe_error(provider,exc)
+                    warnings.append(message)
+                    provider_runs.append({'provider':provider,'status':'failed','detail':message})
+            ai_raw = enrich_engineering_intelligence(ai_raw, filename=filename, source_format=extension.lstrip('.').upper(), rows=rows)
+
+    preserve_saved_review = bool(memory and ai_raw.get("review_saved"))
+    if not preserve_saved_review:
+        if extension in {'.pdf','.png','.jpg','.jpeg','.webp','.bmp','.tif','.tiff'}:
             try:
-                val = float(dim.get("value_mm") or 0)
-            except (ValueError, TypeError):
-                continue
-            if math.isfinite(val) and 0 < val <= 500:
-                candidates.add(val)
-        if len(candidates) == 1:
-            thickness = candidates.pop()
-            ai_raw["thickness_mm"] = thickness
-            drawing.thickness_mm = thickness
-            warnings = list(dict.fromkeys([*warnings, "Thickness estimated from extracted thickness measurement; verify before release."]))
-            rows = ai_result_to_rows(ai_raw, drawing) or rows
-
-    if extension == ".pdf" and "Thickness" not in (ai_raw.get("conflicting_fields") or []) and (drawing.thickness_mm <= 0 or not positive(ai_raw.get("thickness_mm"))):
-        try:
-            with fitz.open(stream=content, filetype="pdf") as doc:
-                printed = recover_printed_thickness(ai_raw, geometry_text(content, filename, ai_raw.get("optical_text_regions") or []))
-            if printed:
-                drawing.thickness_mm = printed
+                recover_round_callouts(ai_raw, geometry_text(content, filename, ai_raw.get('optical_text_regions') or []))
+            except Exception:
+                pass
+        # Recover thickness from an explicitly labelled extracted measurement only.
+        if drawing.thickness_mm <= 0 and "Thickness" not in (ai_raw.get("conflicting_fields") or []):
+            candidates = set()
+            for dim in ai_raw.get("dimensions") or []:
+                if not isinstance(dim, dict):
+                    continue
+                if not re.search(r"\b(?:wall thickness|thickness|thk)\b", str(dim.get("label") or ""), re.I):
+                    continue
+                try:
+                    val = float(dim.get("value_mm") or 0)
+                except (ValueError, TypeError):
+                    continue
+                if math.isfinite(val) and 0 < val <= 500:
+                    candidates.add(val)
+            if len(candidates) == 1:
+                thickness = candidates.pop()
+                ai_raw["thickness_mm"] = thickness
+                drawing.thickness_mm = thickness
+                warnings = list(dict.fromkeys([*warnings, "Thickness estimated from extracted thickness measurement; verify before release."]))
                 rows = ai_result_to_rows(ai_raw, drawing) or rows
-        except Exception as exc:
-            print(f"[THICKNESS WARNING] {exc}")
-    if positive(drawing.thickness_mm) and not positive(ai_raw.get('thickness_mm')):
-        ai_raw['thickness_mm'] = drawing.thickness_mm
-    if "Thickness" not in (ai_raw.get("conflicting_fields") or []) and (not positive(ai_raw.get("thickness_mm")) or not positive(drawing.thickness_mm)):
-        thickness = normalize_thickness(ai_raw)
-        if thickness:
-            drawing.thickness_mm = thickness
+
+        if extension == ".pdf" and "Thickness" not in (ai_raw.get("conflicting_fields") or []) and (drawing.thickness_mm <= 0 or not positive(ai_raw.get("thickness_mm"))):
+            try:
+                with fitz.open(stream=content, filetype="pdf") as doc:
+                    printed = recover_printed_thickness(ai_raw, geometry_text(content, filename, ai_raw.get("optical_text_regions") or []))
+                if printed:
+                    drawing.thickness_mm = printed
+                    rows = ai_result_to_rows(ai_raw, drawing) or rows
+            except Exception as exc:
+                print(f"[THICKNESS WARNING] {exc}")
+        if positive(drawing.thickness_mm) and not positive(ai_raw.get('thickness_mm')):
+            ai_raw['thickness_mm'] = drawing.thickness_mm
+        if "Thickness" not in (ai_raw.get("conflicting_fields") or []) and (not positive(ai_raw.get("thickness_mm")) or not positive(drawing.thickness_mm)):
+            thickness = normalize_thickness(ai_raw)
+            if thickness:
+                drawing.thickness_mm = thickness
+                rows = ai_result_to_rows(ai_raw, drawing) or rows
+        wall = normalize_wall(ai_raw) if "Thickness" not in (ai_raw.get("conflicting_fields") or []) else None
+        if wall:
+            drawing.thickness_mm = wall
+            od, inner = pipe_dimensions(ai_raw)
+            length = developed_tube_length(ai_raw)
+            material_key = _internal_material_key(ai_raw, drawing)
+            if length > 0 and any(key in material_key for key in _INTERNAL_DENSITY_KG_PER_MM3) and ai_raw.get("material_source") != "filename_review_required" and not _ai_has_explicit_weight_evidence(ai_raw) and ai_raw.get("weight_source") != "cad_solid_volume" and not (ai_raw.get("weight_source") == "drawing_stated" and positive(ai_raw.get("drawing_stated_weight_kg"))):
+                drawing.weight_kg = math.pi * (od**2-inner**2)/4 * length * _internal_density(ai_raw, drawing)
+                ai_raw["weight_kg"] = drawing.weight_kg
+                ai_raw["weight_source"] = "geometry_prediction"
+                ai_raw.setdefault("mandatory_fields", {})["weight_kg"] = True
             rows = ai_result_to_rows(ai_raw, drawing) or rows
-    wall = normalize_wall(ai_raw) if "Thickness" not in (ai_raw.get("conflicting_fields") or []) else None
-    if wall:
-        drawing.thickness_mm = wall
-        od, inner = pipe_dimensions(ai_raw)
-        length = float(ai_raw.get("length_mm") or 0)
-        if length <= 0:
-            length = next((float(d.get("value_mm") or 0) for d in ai_raw.get("dimensions", []) if str(d.get("label", "")).lower() in ("length", "overall length")), 0)
-        material_key = _internal_material_key(ai_raw, drawing)
-        if length > 0 and any(key in material_key for key in _INTERNAL_DENSITY_KG_PER_MM3) and not _ai_has_explicit_weight_evidence(ai_raw) and ai_raw.get("weight_source") != "cad_solid_volume":
-            drawing.weight_kg = math.pi * (od**2-inner**2)/4 * length * _internal_density(ai_raw, drawing)
-            ai_raw["weight_kg"] = drawing.weight_kg
-            ai_raw["weight_source"] = "geometry_prediction"
-            ai_raw.setdefault("mandatory_fields", {})["weight_kg"] = True
-        rows = ai_result_to_rows(ai_raw, drawing) or rows
-    if extension == ".pdf":
-        try:
-            with fitz.open(stream=content, filetype="pdf") as doc:
-                ai_raw["purchased_callouts"] = purchased_callouts(geometry_text(content, filename, ai_raw.get("optical_text_regions") or []))
-        except Exception:
-            pass
+        if extension == ".pdf":
+            try:
+                with fitz.open(stream=content, filetype="pdf") as doc:
+                    native_purchases = purchased_callouts(geometry_text(content, filename, ai_raw.get("optical_text_regions") or []))
+                    if native_purchases:
+                        ai_raw["purchased_callouts"] = native_purchases
+            except Exception:
+                pass
 
-    # Final safety normalization: every supported upload must return an editable
-    # engineering review even when OCR/AI/parser coverage is incomplete. Keep
-    # any values that were actually extracted, but explicitly mark unresolved
-    # fields as predicted/review-required instead of failing the workflow.
-    if _mandatory_or_feature_incomplete(ai_raw or {}, drawing, text_preview):
-        ai_raw = dict(ai_raw or {})
-        ai_raw["prediction_status"] = "predicted_review_required"
-        material_data = dict(ai_raw.get("material") or {})
-        material_tokens = [str(material_data.get(k) or "").strip() for k in ("family", "grade", "specification")]
-        material_resolved = any(token and token.casefold() not in {"not detected", "unknown", "n/a", "na"} for token in material_tokens)
-        if not material_resolved:
-            material_data = {"family": "Predicted / Review Required", "grade": "", "specification": ""}
-            ai_raw["material"] = material_data
+        # Final safety normalization: every supported upload must return an editable
+        # engineering review even when OCR/AI/parser coverage is incomplete. Keep
+        # any values that were actually extracted, but explicitly mark unresolved
+        # fields as predicted/review-required instead of failing the workflow.
+        if _mandatory_or_feature_incomplete(ai_raw or {}, drawing, text_preview):
+            ai_raw = dict(ai_raw or {})
+            ai_raw["prediction_status"] = "predicted_review_required"
+            material_data = dict(ai_raw.get("material") or {})
+            material_tokens = [str(material_data.get(k) or "").strip() for k in ("family", "grade", "specification")]
+            material_resolved = any(token and token.casefold() not in {"not detected", "unknown", "n/a", "na"} for token in material_tokens)
+            if not material_resolved:
+                material_data = {"family": "Predicted / Review Required", "grade": "", "specification": ""}
+                ai_raw["material"] = material_data
 
-        existing_dims = list(ai_raw.get("dimensions") or []) if isinstance(ai_raw.get("dimensions"), list) else []
-        dim_labels = " ".join(str(item.get("label") or "").casefold() for item in existing_dims if isinstance(item, dict))
-        predicted_dims = []
-        if "length" not in dim_labels and "overall x" not in dim_labels:
-            predicted_dims.append({"label": "Overall Length (Predicted)", "value_mm": 0.0, "tolerance": "", "quantity": 1, "confidence": 10})
-        if "width" not in dim_labels and "overall y" not in dim_labels and (ai_raw.get("field_applicability") or {}).get("width")!="not_applicable":
-            predicted_dims.append({"label": "Overall Width (Predicted)", "value_mm": 0.0, "tolerance": "", "quantity": 1, "confidence": 10})
-        if float(ai_raw.get("thickness_mm") or drawing.thickness_mm or 0) <= 0 and "thickness" not in dim_labels and "overall z" not in dim_labels and (ai_raw.get("field_applicability") or {}).get("thickness")!="not_applicable":
-            predicted_dims.append({"label": "Thickness (Predicted)", "value_mm": 0.0, "tolerance": "", "quantity": 1, "confidence": 10})
-        if predicted_dims:
-            ai_raw["dimensions"] = [*existing_dims, *predicted_dims]
+            existing_dims = list(ai_raw.get("dimensions") or []) if isinstance(ai_raw.get("dimensions"), list) else []
+            dim_labels = " ".join(str(item.get("label") or "").casefold() for item in existing_dims if isinstance(item, dict))
+            predicted_dims = []
+            if "length" not in dim_labels and "overall x" not in dim_labels:
+                predicted_dims.append({"label": "Overall Length (Predicted)", "value_mm": 0.0, "tolerance": "", "quantity": 1, "confidence": 10})
+            if "width" not in dim_labels and "overall y" not in dim_labels and (ai_raw.get("field_applicability") or {}).get("width")!="not_applicable":
+                predicted_dims.append({"label": "Overall Width (Predicted)", "value_mm": 0.0, "tolerance": "", "quantity": 1, "confidence": 10})
+            if float(ai_raw.get("thickness_mm") or drawing.thickness_mm or 0) <= 0 and "thickness" not in dim_labels and "overall z" not in dim_labels and (ai_raw.get("field_applicability") or {}).get("thickness")!="not_applicable":
+                predicted_dims.append({"label": "Thickness (Predicted)", "value_mm": 0.0, "tolerance": "", "quantity": 1, "confidence": 10})
+            if predicted_dims:
+                ai_raw["dimensions"] = [*existing_dims, *predicted_dims]
 
-        unresolved_note = "PREDICTED / REVIEW REQUIRED: unresolved engineering fields were returned as editable placeholders; confirm them before quotation release."
-        ai_raw["notes"] = list(dict.fromkeys([*(ai_raw.get("notes") or []), unresolved_note]))
-        ai_raw["missing_or_uncertain"] = list(dict.fromkeys([*(ai_raw.get("missing_or_uncertain") or []), unresolved_note]))
-        warnings = list(dict.fromkeys([*warnings, unresolved_note]))
-        drawing = ai_result_to_drawing(ai_raw)
-        rows = ai_result_to_rows(ai_raw, drawing) or rows
-        if "predicted" not in source:
-            source = f"{source}+predicted_review"
+            unresolved_note = "PREDICTED / REVIEW REQUIRED: unresolved engineering fields were returned as editable placeholders; confirm them before quotation release."
+            ai_raw["notes"] = list(dict.fromkeys([*(ai_raw.get("notes") or []), unresolved_note]))
+            ai_raw["missing_or_uncertain"] = list(dict.fromkeys([*(ai_raw.get("missing_or_uncertain") or []), unresolved_note]))
+            warnings = list(dict.fromkeys([*warnings, unresolved_note]))
+            drawing = ai_result_to_drawing(ai_raw)
+            rows = ai_result_to_rows(ai_raw, drawing) or rows
+            if "predicted" not in source:
+                source = f"{source}+predicted_review"
 
+    if not preserve_saved_review:
+        ai_raw['semantic_rules_version'] = 'v122-pilot-primary'
     ai_raw['dimensions'] = clean_dimensions(ai_raw.get('dimensions'))
     if extension in (".pdf", ".dxf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"):
         try:
@@ -6494,7 +7002,7 @@ async def analyze(background_tasks: BackgroundTasks, file: UploadFile = File(...
                 await run_in_threadpool(attach_dxf_evidence, ai_raw, content)
             else:
                 await run_in_threadpool(attach_image_evidence, ai_raw, content, None)
-            if not positive(drawing.thickness_mm) and positive(ai_raw.get('thickness_mm')):
+            if not preserve_saved_review and not positive(drawing.thickness_mm) and positive(ai_raw.get('thickness_mm')):
                 drawing = ai_result_to_drawing(ai_raw)
                 rows = ai_result_to_rows(ai_raw,drawing) or rows
             ai_raw['evidence_hash'] = file_hash
@@ -6502,8 +7010,103 @@ async def analyze(background_tasks: BackgroundTasks, file: UploadFile = File(...
         except Exception as exc:
             print(f"[DRAWING EVIDENCE WARNING] {type(exc).__name__}: {exc}")
 
+    if preserve_saved_review:
+        # Location overlays may be regenerated, but must not overwrite the review.
+        original = memory.get("ai_raw") or {}
+        for key in ("thickness_mm", "weight_kg", "length_mm", "width_mm", "height_mm", "drawing_no", "revision", "description", "material", "manufacturing_review_fields"):
+            if key in original:
+                ai_raw[key] = original[key]
+            else:
+                ai_raw.pop(key, None)
+
     if not preview_image and extension in (".pdf", ".png", ".jpg", ".jpeg", ".webp"):
         preview_image = make_drawing_preview(content, filename)
+
+    if not memory and extension in {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}:
+        if cloud_providers.is_view_label(drawing.description) or not drawing.description.strip():
+            drawing.description = clean_filename_description(filename)
+        ai_raw['description'] = drawing.description
+        if drawing.description == clean_filename_description(filename) and ai_raw.get('description_source') != 'ai_candidate_review_required':
+            ai_raw['description_source'] = 'filename_review_required'
+        ai_raw['provider_runs'] = provider_runs
+        if edocr_report is not None: ai_raw['edocr2_evidence'] = edocr_report
+        if learning_info is not None: ai_raw['learning_context'] = learning_info
+        ai_raw['missing_or_uncertain'] = list(dict.fromkeys([*(str(x) for x in ai_raw.get('missing_or_uncertain') or []),*(str(x) for x in warnings)]))
+        ai_raw = enrich_engineering_intelligence(ai_raw, filename=filename, source_format=extension.lstrip('.').upper(), rows=rows)
+
+    # Costing-specific explicit annotation roles are resolved on the current file,
+    # without overriding approved reviews or changing STEP geometry.
+    if not preserve_saved_review and extension in {'.pdf','.png','.jpg','.jpeg','.webp','.bmp','.tif','.tiff'}:
+        try:
+            ai_raw = await run_in_threadpool(recover_stock_roles, ai_raw, content, filename)
+            if ai_raw.get('openai_stock_candidates'):
+                from app.extraction.openai_reader import apply_roles
+                ai_raw = apply_roles(ai_raw)
+        except Exception as exc:
+            print(f'[STOCK ROLE WARNING] {type(exc).__name__}')
+
+    # The primary Pilot contract is reapplied after legacy enrichment and stock
+    # recovery, so those fallback stages cannot silently replace its selections.
+    # Never reapply model candidates over an engineer-saved review or CAD data.
+    if not memory and not extraction_memory and ai_raw.get('pilot_primary_review'):
+        from app.extraction import pilot_primary
+        ai_raw = pilot_primary.apply(ai_raw, ai_raw['pilot_primary_review'])
+        drawing = ai_result_to_drawing(ai_raw)
+        rows = ai_result_to_rows(ai_raw,drawing)
+        ai_raw = enrich_engineering_intelligence(ai_raw,filename=filename,source_format=extension.lstrip('.').upper(),rows=rows)
+
+    if not preserve_saved_review and extension == '.pdf':
+        try:
+            from app.extraction import tube_recovery
+            recovered = recovered_tube
+            if recovered:
+                ai_raw = tube_recovery.apply(ai_raw, recovered)
+                source += '+vector_tube'
+                ai_raw.setdefault('provider_runs', []).append({'provider':'Vector tube recovery','status':'completed','detail':'Printed axial and diameter dimensions cross-verified against PDF vector geometry.'})
+                drawing = ai_result_to_drawing(ai_raw)
+                rows = ai_result_to_rows(ai_raw, drawing)
+                ai_raw = enrich_engineering_intelligence(ai_raw, filename=filename, source_format='PDF', rows=rows)
+        except Exception as exc:
+            warnings.append('Vector tube recovery failed; review dimensions manually.')
+            print(f'[VECTOR TUBE WARNING] {type(exc).__name__}')
+
+    if category:
+        # Resolve roles a second time for the chosen category. Preserve validated
+        # vector recovery roles for the same drawing, including tube cut length.
+        from app.extraction.category_reanalysis import apply_category
+        ai_raw = apply_category(ai_raw, category, calculate=False)
+        if extension in {'.pdf','.png','.jpg','.jpeg','.webp','.bmp','.tif','.tiff'}:
+            prior_roles = dict(ai_raw.get('stock_role_measurements') or {})
+            prior_conflicts = list(ai_raw.get('stock_role_conflicts') or [])
+            try:
+                ai_raw = await run_in_threadpool(recover_stock_roles, ai_raw, content, filename)
+                conflicts = set(prior_conflicts + ai_raw.get('stock_role_conflicts', []))
+                ai_raw['stock_role_measurements'] = {k:v for k,v in {**prior_roles, **ai_raw.get('stock_role_measurements', {})}.items() if k not in conflicts}
+                ai_raw['stock_role_conflicts'] = sorted(conflicts)
+                if ai_raw.get('openai_stock_candidates'):
+                    from app.extraction.openai_reader import apply_roles
+                    ai_raw = apply_roles(ai_raw)
+            except Exception as exc:
+                warnings.append('Category-specific annotation recovery incomplete; verify missing fields.')
+        ai_raw, drawing, rows = _category_reanalysis(ai_raw, drawing, rows, category, warnings, order_quantity)
+
+    if not category and not preserve_saved_review:
+        from app.extraction.category_reanalysis import apply_initial_formulas
+        predicted=apply_initial_formulas(ai_raw)
+        if predicted != ai_raw:
+            ai_raw=predicted
+            drawing=ai_result_to_drawing(ai_raw)
+            rows=ai_result_to_rows(ai_raw,drawing)
+
+    if not preserve_saved_review:
+        from app.extraction.cost_relevance import clean_extracted_features
+        ai_raw = clean_extracted_features(ai_raw)
+        if rows and all(row.id.startswith(("ai-", "recommended-process-", "lab-", "bom-purchase-auto-")) for row in rows) or ai_raw.get("manufacturing_category") == "Standard Components":
+            rows = ai_result_to_rows(ai_raw, drawing)
+    try:
+        ai_raw["extraction_coverage"] = coverage(drawing.model_dump(), ai_raw)
+    except (ValueError, TypeError, AttributeError):
+        warnings.append("Field coverage diagnostics unavailable; verify drawing fields.")
 
     # Never make database/settings availability part of the Analyze critical
     # path. Return the extraction first; persistence is best-effort background
@@ -6514,7 +7117,9 @@ async def analyze(background_tasks: BackgroundTasks, file: UploadFile = File(...
     except Exception as exc:
         print(f"[ANALYZE SETTINGS WARNING] {type(exc).__name__}: {exc}")
 
-    if auto_dataset_capture:
+    if PERSISTENCE_BACKEND == 'firebase' and firebase_quota_status().get('circuit')=='open':
+        warnings = list(dict.fromkeys([*warnings, 'Firebase quota exhausted: cloud history is not confirmed saved. Rates may be cached or starter estimates; verify prices before release. Keep the local draft.']))
+    if auto_dataset_capture and not category:
         background_tasks.add_task(
             _persist_extraction_safely,
             {
@@ -6529,9 +7134,13 @@ async def analyze(background_tasks: BackgroundTasks, file: UploadFile = File(...
                 "rows": [row.model_dump() for row in rows],
                 "ai_raw": ai_raw,
             },
+            content,
+            file.content_type or "application/octet-stream",
         )
 
     summary = calc(rows)
+    if PERSISTENCE_BACKEND == 'firebase' and firebase_quota_status().get('circuit')=='open':
+        warnings=list(dict.fromkeys([*warnings,'Firebase quota exhausted: rates may be cached or starter estimates; verify prices before quotation release. Cloud history is not confirmed saved.']))
 
     # DFM/BOM are intentionally not generated before returning Analyze. The
     # frontend already requests them asynchronously after the first drawing
@@ -6590,11 +7199,13 @@ async def recover_drawing_evidence(file: UploadFile = File(...), engineering: st
             raise HTTPException(409,'The selected drawing does not match the analyzed source file.')
         if ext=='.pdf':
             with fitz.open(stream=content,filetype='pdf') as doc:
+                recover_positioned_round(data, content, file.filename, data.get('optical_text_regions') or [])
                 recover_printed_thickness(data, geometry_text(content, file.filename, data.get('optical_text_regions') or []))
             normalize_thickness(data)
             if _local_ocr_runtime_available() and not positive(data.get('thickness_mm')):
                 text, _ = await run_in_threadpool(_extract_local_ocr_text, content, file.filename)
                 data['optical_text_regions'] = cached_regions(content)
+                recover_positioned_round(data, content, file.filename, data['optical_text_regions'])
                 recover_printed_thickness(data, geometry_text(content, file.filename, data['optical_text_regions']))
             normalize_thickness(data)
             await run_in_threadpool(attach_pdf_evidence,data,content)
@@ -6751,6 +7362,73 @@ def dataset_stats():
     }
 
 
+def _require_private_candidate_dataset():
+    # Existing app has no login. On public hosting an authenticated gateway is mandatory.
+    hosted = any(os.getenv(k) for k in ("RENDER", "VERCEL", "SERVERLESS"))
+    if hosted and os.getenv("DRAWING_DATASET_PRIVATE_GATEWAY", "").lower() != "true":
+        raise HTTPException(403, "Automatic drawing dataset requires a private authenticated deployment. Configure the gateway before enabling it.")
+
+
+def _drawing_candidate_record(digest, filename, mime, extraction_id, drawing, raw):
+    return {
+        "file_hash": digest, "filename": Path(filename).name,
+        "content_type": mime, "extraction_id": extraction_id,
+        "pipeline_version": EXTRACTION_PIPELINE_VERSION, "updated_at": now(),
+        "category": learning.category(raw), "status": "unverified",
+        "stage": "reviewed_candidate" if raw.get("review_saved") else "automatic_candidate",
+        "drawing": drawing, "ai_raw": raw, "coverage": coverage(drawing, raw),
+    }
+
+
+@app.post("/api/dataset/candidates")
+async def capture_drawing_candidate(file: UploadFile = File(...), file_hash: str = Form(...), extraction_id: str = Form(""), drawing_json: str = Form("{}"), ai_raw_json: str = Form("{}")):
+    """Private, unverified dataset. Never feeds approved examples or training export."""
+    _require_private_candidate_dataset()
+    if not load("settings", defaults_settings()).get("auto_dataset_capture", True):
+        return {"status": "disabled"}
+    content = await read_upload(file)
+    digest = sha256(content).hexdigest()
+    if digest != file_hash:
+        raise HTTPException(409, "Source drawing does not match the analysis.")
+    try:
+        drawing = json.loads(drawing_json)
+        raw = json.loads(ai_raw_json)
+        if not isinstance(drawing, dict) or not isinstance(raw, dict):
+            raise ValueError("Expected drawing and engineering objects")
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, "Invalid drawing metadata.") from exc
+    registered = await run_in_threadpool(get_learning_sample, digest)
+    if registered and registered.get("purpose") == "benchmark":
+        return {"status": "benchmark_excluded"}
+    try:
+        record = _drawing_candidate_record(digest, file.filename or "drawing.bin", file.content_type or "application/octet-stream", extraction_id, drawing, raw)
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise HTTPException(400, "Invalid engineering metadata.") from exc
+    await run_in_threadpool(save_drawing_candidate, record, content)
+    return {"status": "saved", "file_hash": digest}
+
+
+@app.get("/api/dataset/candidates/export")
+def export_drawing_candidates():
+    """Export source files and unverified observations separately from approved labels."""
+    _require_private_candidate_dataset()
+    out = BytesIO()
+    lines = []
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for record, content in drawing_candidates_for_export():
+            digest = record["file_hash"]
+            registered = get_learning_sample(digest)
+            if registered and registered.get("purpose") == "benchmark":
+                continue
+            name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(record["filename"]).name).strip("._") or "drawing.bin"
+            source = f"drawings/{digest}_{name}"
+            archive.writestr(source, content)
+            lines.append(json.dumps({**record, "original_file": source}, ensure_ascii=False))
+        archive.writestr("unverified_candidates.jsonl", "\n".join(lines) + ("\n" if lines else ""))
+    out.seek(0)
+    return StreamingResponse(out, media_type="application/zip", headers={"Content-Disposition": 'attachment; filename="drawing_candidates.zip"'})
+
+
 @app.post("/api/dataset/training")
 async def add_training_sample(
     file: UploadFile = File(...),
@@ -6781,6 +7459,14 @@ async def add_training_sample(
         ai_raw = json.loads(ai_raw_json or "{}")
     except json.JSONDecodeError as exc:
         raise HTTPException(status_code=400, detail="Invalid training metadata JSON.") from exc
+
+    # A held-out benchmark must never be inserted into the training export.
+    try:
+        registered = await run_in_threadpool(get_learning_sample, actual_hash)
+    except Exception as exc:
+        raise HTTPException(503,'Unable to verify training/benchmark separation.') from exc
+    if registered and registered.get('purpose')=='benchmark':
+        raise HTTPException(409,'This drawing is reserved for benchmark evaluation, not training.')
 
     # The uploaded original file is authoritative.
     final_hash = actual_hash
@@ -6814,6 +7500,99 @@ async def add_training_sample(
         "drawing_no": str(drawing.get("drawing_no") or ""),
         "training_samples": total,
     }
+
+
+@app.get("/api/learning/catalog")
+def learning_catalog():
+    return learning.catalog()
+
+
+@app.get("/api/learning/samples")
+def learning_samples():
+    try:
+        records = list_learning_samples(200)
+    except Exception as exc:
+        raise HTTPException(503, "Learning sample storage unavailable: " + type(exc).__name__) from exc
+    return {"samples": records, "limit": 200, "version": learning.VERSION}
+
+
+@app.post("/api/learning/samples")
+async def approve_learning_sample(file: UploadFile = File(...), category: str = Form(...), expected_json: str = Form(...), purpose: str = Form("reference"), confirmed: bool = Form(False), allow_ai_reference: bool = Form(False), expected_hash: str = Form("")):
+    if not confirmed: raise HTTPException(400, "Explicit engineer approval is required.")
+    if category not in learning.CATEGORIES or category == 'Review Required': raise HTTPException(400, "Select a manufacturing category.")
+    if purpose not in ('reference','benchmark'): raise HTTPException(400, "Invalid sample purpose.")
+    if len(expected_json)>30000: raise HTTPException(400, "Expected data is too large.")
+    try: expected=learning.clean_expected(json.loads(expected_json))
+    except (ValueError,TypeError) as exc: raise HTTPException(400, str(exc)) from exc
+    content=await read_upload(file)
+    filename=Path(file.filename or 'drawing').name
+    if Path(filename).suffix.lower() not in {'.pdf','.step','.stp','.dxf','.png','.jpg','.jpeg','.webp','.bmp','.tif','.tiff'}: raise HTTPException(400, 'Unsupported training file format.')
+    digest=sha256(content).hexdigest()
+    if expected_hash and expected_hash.lower()!=digest: raise HTTPException(409,'Original file does not match the reviewed drawing.')
+    try:
+        previous=await run_in_threadpool(get_learning_sample,digest)
+        if previous and previous.get('purpose') != purpose: raise HTTPException(409, 'A drawing cannot switch between benchmark and reference. Use an independent drawing.')
+        stamp=now()
+        record={'file_hash':digest,'filename':filename,'category':category,'purpose':purpose,'status':'approved','expected':expected,'allow_ai_reference':bool(allow_ai_reference and purpose=='reference'),'created_at':(previous or {}).get('created_at',stamp),'updated_at':stamp,'knowledge_version':learning.VERSION}
+        # Store the original only after explicit approval. Existing quotation training
+        # records are independent of reference/benchmark metadata.
+        if not previous:
+            original={'id':'TRN-'+digest[:16].upper(),'created_at':stamp,'filename':filename,'file_hash':digest,'content_type':file.content_type or 'application/octet-stream','drawing':{k:v for k,v in expected.items() if k in learning.IDENTITY+learning.COMMON},'training_source':'engineer_verified_learning','file_size':len(content)}
+            # Avoid overwriting an existing quotation-approved sample, including cost data.
+            from app.db import training_sample_exists
+            already_training=await run_in_threadpool(training_sample_exists,digest)
+            if purpose=='benchmark':
+                if already_training: raise HTTPException(409,'This drawing is already in the quotation training dataset; choose an independent benchmark.')
+                await run_in_threadpool(save_learning_benchmark_source,digest,content,file.content_type or 'application/octet-stream')
+            elif not already_training:
+                await run_in_threadpool(upsert_training_sample,original,content)
+        if previous:
+            prior_snapshot={k:previous.get(k) for k in ('expected','category','status','allow_ai_reference','updated_at')}
+            record['correction_history']=[*(previous.get('correction_history') or []),prior_snapshot][-10:]
+            # Benchmark results become stale when ground truth is edited.
+            if previous.get('expected')==expected and previous.get('category')==category and previous.get('evaluation'):
+                record['evaluation']=previous['evaluation'];record['evaluation_history']=previous.get('evaluation_history') or []
+        await run_in_threadpool(save_learning_sample,record)
+        return record
+    except HTTPException: raise
+    except Exception as exc: raise HTTPException(503,'Unable to save learning sample: '+type(exc).__name__) from exc
+
+
+@app.post("/api/learning/samples/{file_hash}/revoke")
+def revoke_learning_sample(file_hash: str):
+    if not re.fullmatch(r'[a-f0-9]{64}',file_hash): raise HTTPException(400,'Invalid sample identifier.')
+    record=get_learning_sample(file_hash)
+    if not record: raise HTTPException(404,'Learning sample not found.')
+    record={**record,'status':'revoked','allow_ai_reference':False,'updated_at':now()}
+    save_learning_sample(record)
+    return record
+
+
+@app.post("/api/learning/evaluate")
+async def evaluate_learning_sample(background_tasks: BackgroundTasks, file: UploadFile = File(...)):
+    content=await read_upload(file); digest=sha256(content).hexdigest()
+    record=await run_in_threadpool(get_learning_sample,digest)
+    if not record or record.get('status')!='approved' or record.get('purpose')!='benchmark': raise HTTPException(400,'Upload the original approved benchmark drawing. Reference samples cannot be evaluated as holdout data.')
+    await file.seek(0)
+    # Exact-hash review/cache is bypassed. Benchmark expected data never enters
+    # the extraction prompt. Existing STEP and PDF analyzers remain authoritative.
+    result=await analyze(background_tasks,file,True)
+    drawing=result['drawing']; drawing=drawing.model_dump() if hasattr(drawing,'model_dump') else drawing
+    evaluation=learning.evaluate(record['expected'], drawing, result.get('ai_raw') or {}, record['category'])
+    evaluation.update({'evaluated_at':now(),'knowledge_version':learning.VERSION,'pipeline_version':EXTRACTION_PIPELINE_VERSION,'source':result.get('learning_source','')})
+    # Preserve prior approval/revocation and keep a bounded history.
+    latest=await run_in_threadpool(get_learning_sample,digest)
+    if not latest or latest.get('status')!='approved' or latest.get('expected')!=record['expected']: raise HTTPException(409,'Benchmark changed during evaluation; rerun it.')
+    latest={**latest,'evaluation':evaluation,'evaluation_history':([*(latest.get('evaluation_history') or []),evaluation])[-10:],'updated_at':now()}
+    await run_in_threadpool(save_learning_sample,latest)
+    return evaluation
+
+
+@app.post("/api/learning/stock-calculation")
+def learning_stock_calculation(payload: dict):
+    try:
+        return learning.stock_calculation(payload.get('form'),payload.get('values') or {},payload.get('density'),payload.get('rate',0),payload.get('quantity',1),payload.get('yield_fraction',1),payload.get('scrap_rate',0),payload.get('finished_weight'))
+    except (ValueError,TypeError,AttributeError) as exc: raise HTTPException(400,str(exc)) from exc
 
 
 @app.get("/api/dataset/export")
@@ -7088,10 +7867,38 @@ def premium_kpis():
     }
 
 
+def _replace_saved_drafts(existing: list[dict], created: list[dict], draft_ids: list[str]) -> list[dict]:
+    """Only explicit draft IDs may be updated. Completed quotations stay immutable."""
+    if not draft_ids:
+        return [*existing, *created]
+    if len(draft_ids) != len(created) or len(set(draft_ids)) != len(draft_ids):
+        raise HTTPException(status_code=400, detail="Draft selection does not match quotation items.")
+    by_id = {record.get("id"): record for record in existing}
+    for ident in draft_ids:
+        old = by_id.get(ident)
+        if not old or "draft" not in str(old.get("status", "")).lower():
+            raise HTTPException(status_code=409, detail="The quotation is no longer an editable draft. Refresh History before saving.")
+    for ident, record in zip(draft_ids, created):
+        old = by_id[ident]
+        record.update(id=ident, created_at=old.get("created_at", record["created_at"]),
+                      name=old.get("name") or record["name"], updated_at=now())
+    replacements = {record["id"]: record for record in created}
+    return [replacements.get(record.get("id"), record) for record in existing]
+
+
+def commit_history(ids, operation):
+    try:
+        return mutate_quotations(ids, operation)
+    except (HTTPException, QuotaPaused):
+        raise
+    except Exception as exc:
+        raise HTTPException(503, "Quotation change could not be confirmed. Refresh History before retrying.") from exc
+
+
 @app.post("/api/quotations")
 def add_quote(value: QuoteReq):
     record = {
-        "id": "Q-" + datetime.now().strftime("%Y%m%d") + "-" + uuid.uuid4().hex[:5].upper(),
+        "id": "Q-" + datetime.now().strftime("%Y%m%d") + "-" + uuid.uuid4().hex[:12].upper(),
         "created_at": now(),
         "customer": value.customer,
         "name": (
@@ -7108,10 +7915,10 @@ def add_quote(value: QuoteReq):
         "summary": value.summary.model_dump(),
         "rows": [row.model_dump() for row in value.rows],
     }
-    rows = load("quotations", [])
-    rows.append(record)
-    save("quotations", rows)
-    return record
+    ids = [value.draft_id] if value.draft_id else []
+    def update(current):
+        return _replace_saved_drafts(current, [record], ids), record
+    return commit_history(ids, update)
 
 
 @app.post("/api/quotations/batch")
@@ -7119,13 +7926,12 @@ def add_batch_quote(value: BatchSaveReq):
     if not value.items:
         raise HTTPException(status_code=400, detail="No drawings supplied.")
 
-    saved = load("quotations", [])
     created: list[dict] = []
 
     if value.mode == "separate":
         for item in value.items:
             record = {
-                "id": "Q-" + datetime.now().strftime("%Y%m%d") + "-" + uuid.uuid4().hex[:5].upper(),
+                "id": "Q-" + datetime.now().strftime("%Y%m%d") + "-" + uuid.uuid4().hex[:12].upper(),
                 "created_at": now(),
                 "customer": value.customer,
                 "name": (
@@ -7143,14 +7949,13 @@ def add_batch_quote(value: BatchSaveReq):
                 "summary": item.summary.model_dump(),
                 "rows": [row.model_dump() for row in item.rows],
             }
-            saved.append(record)
             created.append(record)
     else:
         total = round(sum(item.summary.selling_price for item in value.items), 2)
         drawing_numbers = [item.drawing.drawing_no for item in value.items]
 
         record = {
-            "id": "Q-" + datetime.now().strftime("%Y%m%d") + "-" + uuid.uuid4().hex[:5].upper(),
+            "id": "Q-" + datetime.now().strftime("%Y%m%d") + "-" + uuid.uuid4().hex[:12].upper(),
             "created_at": now(),
             "customer": value.customer,
             "name": f"Merged {len(value.items)} Drawings - {value.customer}",
@@ -7171,17 +7976,12 @@ def add_batch_quote(value: BatchSaveReq):
                 for item in value.items
             ],
         }
-        saved.append(record)
         created.append(record)
 
-    save("quotations", saved)
-
-    return {
-        "mode": value.mode,
-        "count": len(created),
-        "records": created,
-        "id": created[0]["id"],
-    }
+    def update(current):
+        records = _replace_saved_drafts(current, created, value.draft_ids)
+        return records, {"mode": value.mode, "count": len(created), "records": created, "id": created[0]["id"]}
+    return commit_history(value.draft_ids, update)
 
 
 @app.get("/api/quotations")
@@ -7191,36 +7991,24 @@ def quotations():
 
 @app.put("/api/quotations/{quote_id}/rename")
 def rename_quotation(quote_id: str, value: QuoteRenameReq):
-    rows = load("quotations", [])
     clean_name = value.name.strip()
-
-    for row in rows:
-        if row.get("id") == quote_id:
-            row["name"] = clean_name
-            row["updated_at"] = now()
-            save("quotations", rows)
-            return row
-
-    raise HTTPException(status_code=404, detail="Quotation not found.")
+    if not clean_name:
+        raise HTTPException(422, "Quotation name cannot be blank.")
+    def update(current):
+        if not current:
+            raise HTTPException(404, "Quotation not found.")
+        row = {**current[0], "name": clean_name, "updated_at": now()}
+        return [row], row
+    return commit_history([quote_id], update)
 
 
 @app.delete("/api/quotations/{quote_id}")
 def delete_quotation(quote_id: str):
-    rows = load("quotations", [])
-    next_rows = [
-        row
-        for row in rows
-        if row.get("id") != quote_id
-    ]
-
-    if len(next_rows) == len(rows):
-        raise HTTPException(status_code=404, detail="Quotation not found.")
-
-    save("quotations", next_rows)
-    return {
-        "status": "deleted",
-        "id": quote_id,
-    }
+    def update(current):
+        if not current:
+            raise HTTPException(404, "Quotation not found.")
+        return [], {"status": "deleted", "id": quote_id}
+    return commit_history([quote_id], update)
 
 
 @app.post("/api/export/excel")
@@ -7244,8 +8032,9 @@ def excel(value: DetailedExportReq):
         ("Description", value.drawing.description),
         ("Material", value.drawing.material),
         ("Thickness mm", value.drawing.thickness_mm),
-        ("Weight kg", value.drawing.weight_kg),
+        ("Weight kg / piece", value.drawing.weight_kg if value.drawing.weight_kg > 0 else "Not available"),
         ("Quantity", value.drawing.quantity),
+        ("Total net weight kg", value.drawing.weight_kg * max(1, value.drawing.quantity) if value.drawing.weight_kg > 0 else "Not available"),
     ]
     for i, (key, val) in enumerate(meta, 3):
         ws[f"A{i}"] = key
@@ -7429,10 +8218,19 @@ def excel(value: DetailedExportReq):
         out,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={
-            "Content-Disposition": f'attachment; filename="{value.drawing.drawing_no}_cost_estimate.xlsx"'
+            "Content-Disposition": f'attachment; filename="{_safe_pdf_name(value.drawing.drawing_no)}_cost_estimate.xlsx"'
         },
     )
 
+
+def _archive_export(payload: bytes, filename: str, mime: str) -> None:
+    if PERSISTENCE_BACKEND != "firebase": return
+    try:
+        from app.firebase_store import repository
+        r = repository(); path = r.put_blob("exports", payload, mime)
+        r.write("generated_documents", sha256(payload).hexdigest(), {"filename": filename, "mime_type": mime, "storage_path": path, "created_at": now()})
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Document generated but Firebase archival failed. Retry after checking Storage.") from exc
 
 @app.post("/api/export/pdf")
 def pdf(value: PdfReq):
@@ -7448,11 +8246,16 @@ def pdf(value: PdfReq):
         gst_pct=value.gst_pct,
     )
     safe_no = re.sub(r'[^A-Za-z0-9._-]+', '_', value.drawing.drawing_no or 'drawing')[:80]
+    _archive_export(payload, f"Quotation_{safe_no}.pdf", "application/pdf")
     return StreamingResponse(
         BytesIO(payload),
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="Quotation_{safe_no}.pdf"'},
     )
+
+
+def _safe_pdf_name(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(value)).strip("._-")[:80] or "drawing"
 
 
 def _render_single_batch_pdf(
@@ -7471,18 +8274,21 @@ def _render_single_batch_pdf(
 
     styles = getSampleStyleSheet()
 
+    piece_weight, total_weight = net_weight_labels(item.drawing.model_dump())
     story = [
         Paragraph("QUOTATION", styles["Title"]),
         Spacer(1, 5 * mm),
-        Paragraph(f"<b>Customer:</b> {customer}", styles["BodyText"]),
+        Paragraph(f"<b>Customer:</b> {xml_escape(customer)}", styles["BodyText"]),
         Paragraph(
-            f"<b>Drawing:</b> {item.drawing.drawing_no} / {item.drawing.revision}",
+            f"<b>Drawing:</b> {xml_escape(item.drawing.drawing_no)} / {xml_escape(item.drawing.revision)}",
             styles["BodyText"],
         ),
         Paragraph(
-            f"<b>Description:</b> {item.drawing.description}",
+            f"<b>Description:</b> {xml_escape(item.drawing.description)}",
             styles["BodyText"],
         ),
+        Paragraph(f"<b>Material:</b> {xml_escape(item.drawing.material or 'Review required')}", styles["BodyText"]),
+        Paragraph(f"<b>Weight / pc:</b> {piece_weight} | <b>Total net weight:</b> {total_weight} | <b>Quantity:</b> {max(1, item.drawing.quantity)}", styles["BodyText"]),
         Spacer(1, 5 * mm),
     ]
 
@@ -7575,7 +8381,7 @@ def _render_merged_batch_pdf(
     story = [
         Paragraph("QUOTATION", styles["Title"]),
         Spacer(1, 4 * mm),
-        Paragraph(f"<b>Customer:</b> {customer}", styles["BodyText"]),
+        Paragraph(f"<b>Customer:</b> {xml_escape(customer)}", styles["BodyText"]),
         Paragraph(
             f"<b>Drawings:</b> {len(items)}",
             styles["BodyText"],
@@ -7583,18 +8389,29 @@ def _render_merged_batch_pdf(
         Spacer(1, 5 * mm),
     ]
 
+    from reportlab.lib.styles import ParagraphStyle
+    cell_style = ParagraphStyle("BatchCell", parent=styles["BodyText"], fontSize=7.4, leading=9, spaceBefore=0, spaceAfter=0)
+    def cell(value: str):
+        return Paragraph(xml_escape(str(value or "")), cell_style)
+
     data = [
         [
             "Sl.",
             "Drawing No.",
             "Rev",
             "Description",
+            "Material",
             "Qty",
+            "Weight/pc",
+            "Net weight",
             "Unit Price (INR)",
             "Line Total (INR)",
         ]
     ]
 
+    from reportlab.lib.styles import ParagraphStyle
+    header_style = ParagraphStyle("BatchHeader", parent=cell_style, textColor=colors.white, fontName="Helvetica-Bold", fontSize=7, leading=8)
+    data[0] = [Paragraph(xml_escape(label), header_style) for label in data[0]]
     grand_total = 0.0
 
     for index, item in enumerate(items, 1):
@@ -7602,14 +8419,18 @@ def _render_merged_batch_pdf(
         line_total = float(item.summary.selling_price)
         unit_price = line_total / qty if qty else line_total
         grand_total += line_total
+        piece_weight, total_weight = net_weight_labels(item.drawing.model_dump())
 
         data.append(
             [
                 str(index),
-                item.drawing.drawing_no,
-                item.drawing.revision,
-                item.drawing.description,
+                cell(item.drawing.drawing_no),
+                cell(item.drawing.revision),
+                cell(item.drawing.description),
+                cell(item.drawing.material or "Review required"),
                 str(qty),
+                cell(piece_weight),
+                cell(total_weight),
                 f"{unit_price:,.2f}",
                 f"{line_total:,.2f}",
             ]
@@ -7618,13 +8439,16 @@ def _render_merged_batch_pdf(
     table = Table(
         data,
         colWidths=[
+            7 * mm,
+            19 * mm,
+            10 * mm,
+            33 * mm,
+            23 * mm,
             9 * mm,
-            24 * mm,
-            13 * mm,
-            65 * mm,
-            12 * mm,
-            27 * mm,
-            29 * mm,
+            18 * mm,
+            18 * mm,
+            22 * mm,
+            23 * mm,
         ],
         repeatRows=1,
     )
@@ -7638,7 +8462,7 @@ def _render_merged_batch_pdf(
                 ("FONTSIZE", (0, 0), (-1, -1), 7.4),
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
                 ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#D9D9D9")),
-                ("ALIGN", (4, 1), (-1, -1), "RIGHT"),
+                ("ALIGN", (5, 1), (-1, -1), "RIGHT"),
             ]
         )
     )

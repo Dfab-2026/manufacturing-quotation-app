@@ -77,8 +77,7 @@ def main() -> int:
 
     print("[bootstrap] Dependency verification passed.", flush=True)
     print("[bootstrap] Starting FastAPI on http://127.0.0.1:8000", flush=True)
-    os.execv(
-        str(py),
+    return subprocess.call(
         [
             str(py),
             "-m",
@@ -90,8 +89,8 @@ def main() -> int:
             "8000",
             "--reload",
         ],
+        cwd=ROOT,
     )
-    return 0
 
 
 if __name__ == "__main__":

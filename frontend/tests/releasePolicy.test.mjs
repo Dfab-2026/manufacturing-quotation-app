@@ -4,10 +4,10 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, rmSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { CHECKED_PACKAGES, TARGET_RUNTIME, TARGET_OVERRIDES, migrationManifest, supportedNext, supportedReact, releaseLockReady, nodeSupported } from '../scripts/release-policy.mjs';
+import { CHECKED_PACKAGES, REQUIRED_RUNTIME_FILES, installedRuntimeIssues, TARGET_RUNTIME, TARGET_OVERRIDES, migrationManifest, supportedNext, supportedReact, releaseLockReady, nodeSupported } from '../scripts/release-policy.mjs';
 const sourceManifest=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8'));
 const seedManifest={...sourceManifest,dependencies:{...sourceManifest.dependencies,next:'^13.5.0',react:'^17.0.2','react-dom':'^17.0.2'},devDependencies:{...sourceManifest.devDependencies,'@types/react':'^17.0.0','@types/react-dom':'^17.0.0'}};
-const versions={'next':'16.4.6','react':'19.3.1','react-dom':'19.3.1','@types/react':'19.3.0','@types/react-dom':'19.3.0','typescript':'5.9.3','occt-import-js':'0.0.23','three':'0.185.1','ag-grid-community':'32.3.9','ag-grid-react':'32.3.9','postcss':'8.5.33','sharp':'0.35.5'};
+const versions={'next':'16.4.6','react':'19.3.1','react-dom':'19.3.1','@types/react':'19.3.0','@types/react-dom':'19.3.0','@types/node':'20.19.43','typescript':'5.9.3','occt-import-js':'0.0.23','three':'0.185.1','ag-grid-community':'32.3.9','ag-grid-react':'32.3.9','postcss':'8.5.33','sharp':'0.35.5'};
 const makeLock=(manifest, overrides={})=>({name:manifest.name,version:manifest.version,lockfileVersion:3, packages:{'':{name:manifest.name,version:manifest.version,engines:manifest.engines,dependencies:manifest.dependencies,devDependencies:manifest.devDependencies},...Object.fromEntries(Object.entries({...versions,...overrides}).map(([k,v])=>[`node_modules/${k}`,{version:v}]))}});
 test('deployment rejects the original unsupported release and invalid/prerelease versions',()=>{
   for (const version of ['14.2.35','15.5.0','16.4.5','16.4.6-canary.0','garbage','']) assert.equal(supportedNext(version),false,version);
@@ -55,8 +55,9 @@ if(cmd==='install') {
  if(m.dependencies.next!=='16.4.6'||m.dependencies.react!==m.dependencies['react-dom']||m.devDependencies['@types/react']!=='19.3.0') process.exit(7);
  fs.writeFileSync('package-lock.json',JSON.stringify({name:m.name,version:m.version,lockfileVersion:3,packages:{'':{name:m.name,version:m.version,engines:m.engines,dependencies:m.dependencies,devDependencies:m.devDependencies},...Object.fromEntries(Object.entries(versions).map(([k,v])=>['node_modules/'+k,{version:v}]))}}));
 } else if(cmd==='ci') {
- for(const name of ${JSON.stringify(CHECKED_PACKAGES)}) {const p=path.join('node_modules',name);fs.mkdirSync(p,{recursive:true});fs.writeFileSync(path.join(p,'package.json'),JSON.stringify({version:versions[name]}));}
- fs.mkdirSync('public/vendor/occt',{recursive:true});for(const name of ['occt-import-js.js','occt-import-js.wasm']) fs.writeFileSync('public/vendor/occt/'+name,'fixture');
+ for(const name of Object.keys(versions)) {const p=path.join('node_modules',name);fs.mkdirSync(p,{recursive:true});fs.writeFileSync(path.join(p,'package.json'),JSON.stringify({version:versions[name]}));}
+ for(const file of ${JSON.stringify(REQUIRED_RUNTIME_FILES)}) {fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,'fixture');}
+ fs.mkdirSync('public/vendor/occt',{recursive:true});fs.mkdirSync('node_modules/occt-import-js/dist',{recursive:true});for(const name of ['occt-import-js.js','occt-import-js.wasm']) {fs.writeFileSync('public/vendor/occt/'+name,'fixture');fs.writeFileSync('node_modules/occt-import-js/dist/'+name,'fixture');}
 } else if(cmd==='run' && args[0]==='release:check') {
  const cp=await import('node:child_process');
  for(const [script,scriptArgs] of [['install-release.mjs',['--if-needed']],['check-release.mjs',[]]]){
@@ -169,14 +170,16 @@ test('release runner identifies the failing command and never reports a false pa
   const dir=mkdtempSync(join(tmpdir(),'mq-release-runner-'));
   try {
     mkdirSync(join(dir,'scripts'));
+    mkdirSync(join(dir,'tests'));
+    writeFileSync(join(dir,'tests','smoke.test.mjs'),"import {test} from 'node:test'; test('smoke',()=>{});");
     for(const name of ['run-release-check.mjs','release-policy.mjs']) copyFileSync(new URL('../scripts/'+name,import.meta.url),join(dir,'scripts',name));
     const stub="import {appendFileSync} from 'node:fs'; const args=process.argv.slice(2); appendFileSync('calls.log',args.join(' ')+'\\n'); if(process.env.BAD_STAGE && args.includes(process.env.BAD_STAGE)) process.exit(17);";
     for(const name of ['install-release','check-release']) writeFileSync(join(dir,'scripts',name+'.mjs'),stub);
     for(const name of ['next/dist/bin/next','typescript/bin/tsc']) {const path=join(dir,'node_modules',name);mkdirSync(join(path,'..'),{recursive:true});writeFileSync(path,stub);}
     const npm=join(dir,'npm.mjs');writeFileSync(npm,stub);
     const run=bad=>spawnSync(process.execPath,[join(dir,'scripts','run-release-check.mjs')],{cwd:dir,env:{...process.env,npm_execpath:npm,BAD_STAGE:bad},encoding:'utf8'});
-    const failed=run('audit');assert.equal(failed.status,17);assert.match(failed.stderr,/FAILED 6\/8.*vulnerability audit/i);assert.doesNotMatch(failed.stdout,/All release checks passed/);
-    const buildFailed=run('build');assert.equal(buildFailed.status,17);assert.match(buildFailed.stderr,/FAILED 7\/8.*production build/i);
+    const failed=run('audit');assert.equal(failed.status,17);assert.match(failed.stderr,/FAILED 7\/9.*vulnerability audit/i);assert.doesNotMatch(failed.stdout,/All release checks passed/);
+    const buildFailed=run('build');assert.equal(buildFailed.status,17);assert.match(buildFailed.stderr,/FAILED 8\/9.*production build/i);
     const passed=run('');assert.equal(passed.status,0,passed.stderr);assert.match(passed.stdout,/All release checks passed/);
   } finally {rmSync(dir,{recursive:true,force:true});}
 });
@@ -220,3 +223,29 @@ test('Vercel legacy backend-api rewrite uses the intended server-side backend or
     destination: 'https://custom-api.example.com/:path*'
   }]);
 });
+
+
+test('valid lock rejects a different version for an exactly pinned dependency',()=>{
+ const manifest=migrationManifest(seedManifest);
+ assert.equal(releaseLockReady(manifest,makeLock(manifest,{next:'16.4.7'})),false);
+});
+test('partial installation is repaired even when package metadata exists',()=>withFixture(f=>{
+ assert.equal(f.run('prepare-release.mjs').status,0);
+ const lock=JSON.parse(readFileSync(f.lockPath,'utf8'));
+ assert.deepEqual(installedRuntimeIssues(f.dir,lock),[]);
+ rmSync(join(f.dir,'node_modules','next','dist','bin','next'));
+ assert.ok(installedRuntimeIssues(f.dir,lock).some(v=>v.includes('dist/bin/next')));
+ assert.notEqual(f.run('check-release.mjs').status,0);
+ assert.equal(f.run('install-release.mjs',['--if-needed']).status,0);
+ assert.deepEqual(installedRuntimeIssues(f.dir,lock),[]);
+ const calls=f.calls().length;
+ assert.equal(f.run('install-release.mjs',['--if-needed']).status,0);
+ assert.equal(f.calls().length,calls);
+}));
+test('a mismatched CAD runtime asset is repaired from the locked install',()=>withFixture(f=>{
+ assert.equal(f.run('prepare-release.mjs').status,0);
+ writeFileSync(join(f.dir,'public/vendor/occt/occt-import-js.wasm'),'stale');
+ assert.notEqual(f.run('check-release.mjs').status,0);
+ assert.equal(f.run('install-release.mjs',['--if-needed']).status,0);
+ assert.equal(f.run('check-release.mjs').status,0);
+}));

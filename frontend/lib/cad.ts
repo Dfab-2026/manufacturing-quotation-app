@@ -1006,5 +1006,6 @@ export async function inspectCadFile(
   })();
 
   cadSummaryCache.set(file, promise);
+  void promise.then(result => { if (result.parser_status !== "parsed") cadSummaryCache.delete(file); }, () => cadSummaryCache.delete(file));
   return promise;
 }

@@ -3,6 +3,7 @@ Historical totals are not trusted as labels for geometric or costing predictions
 """
 import json
 import math
+import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -69,11 +70,16 @@ def laser_units(length_mm, thickness_mm, piercings, quantity):
     if not all((l,t,q)):return 0.0
     return ((l/1000)+0.1*positive(piercings))*t*q
 
+def reference_path():
+    return Path(os.getenv('MANUAL_RFQ_REFERENCE_PATH') or Path(__file__).resolve().parents[1]/'private_reference'/'manual_quotation.json')
+
 @lru_cache(maxsize=1)
 def reference():
-    path=Path(__file__).resolve().parents[1]/'private_reference'/'manual_quotation.json'
-    try:return json.loads(path.read_text(encoding='utf-8')).get('by_drawing',{})
-    except (OSError,ValueError):return {}
+    path=reference_path()
+    try:
+        data=json.loads(path.read_text(encoding='utf-8')).get('by_drawing',{})
+        return data if isinstance(data,dict) else {}
+    except (OSError,ValueError,AttributeError):return {}
 
 def historical_note(drawing_no):
     data=reference().get(str(drawing_no or '').strip().upper())

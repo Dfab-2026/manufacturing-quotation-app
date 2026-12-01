@@ -39,6 +39,12 @@ def _numeric(value: object, default: float = 0.0) -> float:
     return number if isfinite(number) else default
 
 
+def net_weight_labels(drawing: dict) -> tuple[str, str]:
+    weight = _numeric(drawing.get('weight_kg'))
+    qty = max(1, int(_numeric(drawing.get('quantity'), 1)))
+    return (f'{weight:,.3f} kg', f'{weight * qty:,.3f} kg') if weight > 0 else ('Not available', 'Not available')
+
+
 def _preview(value: str) -> Image | None:
     """Accept only small raster data URLs; never load user-supplied remote URLs."""
     if not value or len(value) > 2_900_000:
@@ -89,7 +95,7 @@ def _engineering_lines(engineering: dict, drawing: dict) -> list[str]:
     if _numeric(drawing.get('weight_kg')) > 0:
         source = str(engineering.get('weight_source') or '').lower()
         suffix = ' (calculated from geometry and assumed density)' if 'cad' in source else ''
-        result.append(f'Net weight: {_numeric(drawing["weight_kg"]):.3f} kg{suffix}')
+        result.append(f'Net weight per piece: {_numeric(drawing["weight_kg"]):.3f} kg{suffix}')
     if _numeric(drawing.get('thickness_mm')) > 0:
         result.append(f'Wall/plate thickness: {_numeric(drawing["thickness_mm"]):g} mm (verify applicable feature)')
     return result[:7]
@@ -132,11 +138,13 @@ def make_quotation_pdf(*, customer: str, drawing: dict, rows: list[dict],
     content = [P('BUDGETARY MANUFACTURING QUOTATION', 'title'),
                P(drawing.get('description') or drawing.get('drawing_no') or 'Manufactured component', 'subtitle'),
                Spacer(1, 10)]
+    piece_weight, total_weight = net_weight_labels(drawing)
     meta = [
         [P('Quotation ref.', 'small'), P(reference), P('Date', 'small'), P(date)],
         [P('Customer', 'small'), P(customer or 'To be confirmed'), P('Quantity', 'small'), P(f'{qty} No.')],
         [P('Drawing no.', 'small'), P(drawing.get('drawing_no') or 'Unspecified'), P('Revision', 'small'), P(drawing.get('revision') or 'Unspecified')],
         [P('Material', 'small'), P(drawing.get('material') or 'Review required'), P('Status', 'small'), P('Budgetary / review')],
+        [P('Weight / pc', 'small'), P(piece_weight), P('Total net weight', 'small'), P(total_weight)],
     ]
     tbl = Table(meta, colWidths=[29*mm,69*mm,29*mm,47*mm], hAlign='LEFT')
     tbl.setStyle(TableStyle([('BACKGROUND', (0,0),(-1,-1),PALE),('VALIGN',(0,0),(-1,-1),'MIDDLE'),

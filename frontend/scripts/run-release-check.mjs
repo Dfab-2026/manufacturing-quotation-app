@@ -1,3 +1,4 @@
+import {readdirSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {nodeSupported} from './release-policy.mjs';
@@ -16,8 +17,9 @@ const steps = [
   ['Release orchestration regression tests', process.execPath, [npmCli,'run','test:release']],
   ['Drawing locator regression tests', process.execPath, [npmCli,'run','test:locator']],
   ['API routing regression tests', process.execPath, [npmCli,'run','test:routing']],
+  ['Full frontend regression suite', process.execPath, ['--experimental-strip-types','--test',...readdirSync(new URL('../tests/', import.meta.url)).filter(name=>name.endsWith('.test.mjs')).sort().map(name=>'tests/'+name)]],
   ['Dependency vulnerability audit', process.execPath, [npmCli,'audit','--audit-level=high']],
-  ['Next.js production build (includes framework type and lint checks)', process.execPath, ['node_modules/next/dist/bin/next','build']],
+  ['Next.js production build (includes framework type checks)', process.execPath, ['node_modules/next/dist/bin/next','build']],
   ['Final TypeScript check', process.execPath, ['node_modules/typescript/bin/tsc','--noEmit']],
 ];
 for (const [index,[name,command,args]] of steps.entries()) {

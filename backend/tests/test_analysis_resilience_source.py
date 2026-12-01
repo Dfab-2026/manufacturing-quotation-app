@@ -15,11 +15,10 @@ def test_drawing_ids_are_uuid_shaped_and_not_raw_hashes():
 
 
 def test_analyze_cad_initializes_chamfers_in_payload():
-    source = (ROOT / 'app' / 'main.py').read_text(encoding='utf-8')
-    cad = source[source.index('def analyze_cad'):source.index('@app.post("/api/analyze")')]
-    assert '"chamfers": []' in cad
-    assert '"holes": []' in cad
-    assert '"threads": []' in cad
+    from app.main import CadAnalysisReq, analyze_cad
+    result=analyze_cad(CadAnalysisReq(filename='unknown.step',file_hash='v110-empty-features',format='STEP',parser_status='parsed',dimensions_mm={'x':20,'y':20,'z':20}))
+    for key in ('chamfers','holes','threads'):
+        assert isinstance(result['ai_raw'][key],list)
 
 
 def test_supported_analysis_formats_include_pdf_images_and_cad():
@@ -29,7 +28,9 @@ def test_supported_analysis_formats_include_pdf_images_and_cad():
 
 
 def test_prediction_fallback_is_present():
-    source = (ROOT / 'app' / 'main.py').read_text(encoding='utf-8')
-    assert 'def _predicted_analysis_from_source' in source
-    assert 'predicted_needs_review' in source
-    assert 'No unsupported numeric geometry was fabricated.' in source
+    from app.main import FallbackAnalysisReq, analyze_fallback
+    result=analyze_fallback(FallbackAnalysisReq(filename='unreadable.pdf',reason='Unreadable source'))
+    raw=result['ai_raw']
+    assert raw['prediction_status']=='predicted_review_required'
+    assert all(not d.get('value_mm') for d in raw['dimensions'])
+    assert raw['missing_or_uncertain']

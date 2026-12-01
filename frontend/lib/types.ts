@@ -22,6 +22,10 @@ export type CostRow = {
   rateId?: string | null;
   rateSource: string;
   criticalScore: number;
+  manualQuantity?: boolean;
+  stockUnitWeightKg?: number | null;
+  stockCapacity?: number | null;
+  stockOrderQty?: number | null;
 };
 
 export type QuoteSummary = {
@@ -65,6 +69,7 @@ export type EngineeringEvidence = {
 
 export type EngineeringCompleteness = {
   engineering_data: number;
+  field_review?: {key:string; label:string; value:string; status:string; basis:string; required:boolean}[];
   cost_confidence: number;
   classification_confidence: number;
   rate_coverage: number;
@@ -100,7 +105,22 @@ export type CostTraceItem = {
 };
 
 export type AIExtraction = {
+  category_reanalysis?: string;
+  category_detected_before_reanalysis?: string;
+  review_saved?: boolean;
+  review_draft_edited?: boolean;
+  learning_context?: {version:string;category:string;reference_count:number;reference_hashes?:string[];status:string};
   product_region_policy?: string;
+  provider_runs?: {provider:string; status:string; detail:string; model?:string}[];
+  edocr2_evidence?: {status:string; detail:string; page_count?:number; pages:{page:number; status:string; dimensions?:string; gdt?:string; tables?:string; other?:string; tesseract_dimensions?:string; error?:string; truncated?:boolean}[]};
+  description_source?: string;
+  material_source?: string;
+  review_confirmations?: Record<string,string>;
+  manufacturing_review_fields?: Record<string,string>;
+  assembly_weight_includes_purchased_parts?: boolean;
+  stock_role_measurements?: Record<string,{value:number;status:string;basis:string;formula?:string}>;
+  stock_role_conflicts?: string[];
+  manual_review_fields?: Record<string,boolean>;
   conflicting_fields?: string[];
   field_applicability?: Record<string, "not_applicable" | "review_required">;
   manufacturing_category?: string;
@@ -132,6 +152,7 @@ export type AIExtraction = {
   evidence?: EngineeringEvidence[];
   engineering_intelligence?: EngineeringIntelligence;
   assembly_parts?: AssemblyPartExtraction[];
+  purchased_callouts?: {description:string; specification?:string; quantity?:number; source?:string}[];
   material?: {
     family?: string;
     grade?: string;
@@ -141,6 +162,7 @@ export type AIExtraction = {
   weight_kg?: number | null;
   weight_source?: string;
   drawing_stated_weight_kg?: number;
+  drawing_weight_candidate_kg?: number;
   weight_prediction?: {
     base_weight_kg: number;
     allowance_kg: number;
@@ -151,6 +173,7 @@ export type AIExtraction = {
   product_quantity?: number;
   dimensions?: EngineeringFeature[];
   holes?: EngineeringFeature[];
+  slots?: EngineeringFeature[];
   threads?: EngineeringFeature[];
   chamfers?: EngineeringFeature[];
   bends?: EngineeringFeature[];
@@ -221,6 +244,13 @@ export type Settings = {
 };
 
 export type RateItem = {
+  length_mm?: number;
+  width_mm?: number;
+  thickness_mm?: number;
+  density_kg_m3?: number;
+  sheet_size?: "Full" | "Half" | "Quarter" | "Custom";
+  sheet_weight_kg?: number;
+  sheet_reference?: string;
   id: string;
   category: "MATERIAL" | "PROCESS" | "LABOUR" | "OTHER" | "COMMERCIAL";
   name: string;

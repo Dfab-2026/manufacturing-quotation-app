@@ -1,0 +1,7 @@
+import test from 'node:test';import assert from 'node:assert/strict';
+import {refreshCategoryPredictions,reviewWeights,reviewMaterialBasis,stockValue} from '../lib/reviewCosting.ts';
+const volume=Math.PI*(50.8**2-48.8**2)*1450;
+const raw={manufacturing_category:'Piping',part_form:'Tube / Pipe',thickness_basis:'CAD paired wall estimate',weight_source:'cad_solid_volume',cad_geometry:{volume_mm3:volume},stock_role_measurements:{outside_diameter_mm:{value:101.6,status:'Predicted'},inside_diameter_mm:{value:97.6,status:'Predicted',formula:'pipe_id'},developed_length_mm:{value:1450,status:'Predicted'}}};
+const drawing={description:'Tube',material:'AISI 316',thickness_mm:2,weight_kg:volume*7980/1e9,quantity:1};
+test('original CAD volume and material costing use the same grade density',()=>{assert.ok(Math.abs(reviewWeights(raw,drawing).effective-drawing.weight_kg)<1e-6);assert.ok(Math.abs(reviewMaterialBasis(raw,drawing,'Piping',8000).kg-drawing.weight_kg)<1e-6)});
+test('manual CAD wall edit replaces original volume prediction and updates bore and material cost',()=>{const d={...drawing,thickness_mm:3};const next=refreshCategoryPredictions({...raw,manual_review_fields:{thickness_mm:true}},d);assert.equal(stockValue(next,'inside_diameter_mm'),'95.6');const expected=Math.PI*(101.6**2-95.6**2)/4*1450*7980/1e9;assert.ok(Math.abs(reviewWeights(next,d).effective-expected)<1e-6);assert.ok(Math.abs(reviewMaterialBasis(next,d,'Piping',8000).kg-expected)<1e-6);});

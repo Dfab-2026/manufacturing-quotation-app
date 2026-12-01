@@ -1,9 +1,10 @@
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
-Start-Process powershell -ArgumentList '-NoExit','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\START_BACKEND.ps1"
-if (-not (Test-Path "$PSScriptRoot\frontend\node_modules")) {
-    Push-Location "$PSScriptRoot\frontend"
-    npm install
-    Pop-Location
-}
+# Repair incomplete dependencies using the committed lockfile before launching.
+Push-Location "$PSScriptRoot\frontend"
+try {
+    npm run release:install -- --if-needed
+    if ($LASTEXITCODE -ne 0) { throw "Frontend dependency installation failed (exit $LASTEXITCODE). See npm output above." }
+} finally { Pop-Location }
+Start-Process powershell -ArgumentList '-NoExit','-ExecutionPolicy','Bypass','-File',("`"{0}\START_BACKEND.ps1`"" -f $PSScriptRoot)
 Start-Process powershell -ArgumentList '-NoExit','-Command',"Set-Location '$PSScriptRoot\frontend'; npm run dev"

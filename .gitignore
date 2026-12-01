@@ -61,3 +61,10 @@ backend/private_reference/
 
 # Local quotation database
 backend/data/*.sqlite3*
+
+# Private local drawing blobs
+backend/local_storage/
+*.bak
+
+# Private V125 cached engineering candidates and confirmed rates
+backend/quota_cache/

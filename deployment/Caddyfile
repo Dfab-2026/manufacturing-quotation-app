@@ -1,0 +1,22 @@
+# Dedicated private gateway; requires Caddy 2.8+ and a TLS-enabled domain.
+# Set origin URLs, gateway secret, user and bcrypt password hash in the process environment.
+{$QUOTATION_GATEWAY_DOMAIN} {
+    basic_auth {
+        {$QUOTATION_GATEWAY_USER} {$QUOTATION_GATEWAY_PASSWORD_HASH}
+    }
+    header Cache-Control "private, no-store"
+    handle_path /backend-api/* {
+        reverse_proxy {$QUOTATION_BACKEND_ORIGIN} {
+            header_up Host {upstream_hostport}
+            header_up -Authorization
+            header_up X-Quotation-Gateway {$QUOTATION_GATEWAY_SECRET}
+        }
+    }
+    handle {
+        reverse_proxy {$QUOTATION_FRONTEND_ORIGIN} {
+            header_up Host {upstream_hostport}
+            header_up -Authorization
+            header_up X-Quotation-Gateway {$QUOTATION_GATEWAY_SECRET}
+        }
+    }
+}

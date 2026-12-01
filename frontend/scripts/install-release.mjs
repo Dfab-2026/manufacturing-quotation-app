@@ -1,7 +1,7 @@
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { CHECKED_PACKAGES, lockVersion, nodeSupported, releaseLockReady } from './release-policy.mjs';
+import { installedRuntimeIssues, lockVersion, nodeSupported, releaseLockReady } from './release-policy.mjs';
 
 // Normal/local releases install exactly the checked-in lockfile. Vercel has a
 // narrowly scoped recovery path for a stale lock paired with an already pinned
@@ -23,13 +23,7 @@ function npm(...args) {
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`npm ${args.join(' ')} failed (${result.status ?? result.signal})`);
 }
-function runtimeReady(lock) {
-  return CHECKED_PACKAGES.every(name => {
-    try { return readJSON(new URL(`../node_modules/${name}/package.json`, import.meta.url)).version === lockVersion(lock, name); }
-    catch { return false; }
-  }) && ['occt-import-js.js', 'occt-import-js.wasm'].every(name =>
-    existsSync(new URL(`../public/vendor/occt/${name}`, import.meta.url)));
-}
+
 try {
   const manifest = readJSON(new URL('../package.json', import.meta.url));
   let lock = readJSON(new URL('../package-lock.json', import.meta.url));
@@ -47,12 +41,22 @@ try {
       throw new Error('The committed package.json and package-lock.json do not meet the release policy. Run npm run release:prepare locally, verify it passes, and commit BOTH files together.');
     }
   }
-  if (!process.argv.includes('--if-needed') || !runtimeReady(lock)) {
-    npm('ci', '--include=dev', '--no-audit', '--no-fund');
+  let issues = installedRuntimeIssues(cwd, lock);
+  if (!process.argv.includes('--if-needed') || issues.length) {
+    if (issues.length) console.log(`[release] Dependency repair required (${issues.length} missing or invalid files/packages).`);
+    // npm still verifies the committed lock and tarball integrity. Prefer cached
+    // packages, but do not force offline mode or bypass audit. Bound retry delay
+    // to avoid hanging indefinitely on registry DNS failures.
+    npm('ci', '--include=dev', '--no-audit', '--no-fund', '--prefer-offline', '--fetch-retries=1', '--fetch-retry-mintimeout=1000', '--fetch-retry-maxtimeout=5000');
+    issues = installedRuntimeIssues(cwd, lock);
   }
-  if (!runtimeReady(lock)) throw new Error('Installed dependencies or CAD assets differ from the validated lockfile.');
+  if (issues.length) throw new Error('Installed dependencies or CAD assets differ from the validated lockfile:\n' + issues.join('\n'));
   console.log(`Release dependencies ready from validated lockfile: Next.js ${lockVersion(lock, 'next')}, React ${lockVersion(lock, 'react')}.`);
 } catch (error) {
   console.error(`Release install failed: ${error.message}`);
+  if (/^npm (ci|install) /.test(error.message)) {
+    console.error('[release] Check the npm debug log above for the first real error. If it contains EAI_AGAIN, ENOTFOUND, ETIMEDOUT, or ENOTCACHED, check registry connectivity and the local cache.');
+    console.error('[release] Diagnostic commands: npm config get registry; npm ping; npm cache verify. Then retry npm run release:install. Do not delete the committed lockfile or disable TLS/audit.');
+  }
   process.exitCode = 1;
 }

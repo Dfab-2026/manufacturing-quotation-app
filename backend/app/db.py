@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 import os
 import uuid
 from pathlib import Path
@@ -26,9 +27,14 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.pool import NullPool, StaticPool
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+PERSISTENCE_BACKEND = os.getenv("PERSISTENCE_BACKEND", "firebase" if (os.getenv("FIREBASE_PROJECT_ID") or os.getenv("RENDER") or os.getenv("VERCEL")) else "local").strip().lower()
+if PERSISTENCE_BACKEND not in {"firebase", "local"}:
+    raise RuntimeError("PERSISTENCE_BACKEND must be firebase or local")
+if PERSISTENCE_BACKEND == "local" and (os.getenv("RENDER") or os.getenv("VERCEL")):
+    raise RuntimeError("Local persistence is not permitted in hosted deployments")
 
-RAW_DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+RAW_DATABASE_URL = ""  # Remote PostgreSQL is no longer an active backend.
 DATABASE_CONFIGURED = bool(RAW_DATABASE_URL)
 DATABASE_ENGINE_FALLBACK = False
 LOCAL_DATABASE = not DATABASE_CONFIGURED and not (os.getenv("VERCEL") or os.getenv("RENDER") or os.getenv("SERVERLESS") == "1")
@@ -227,6 +233,27 @@ class TrainingSampleRecord(Base):
     file_size: Mapped[int] = mapped_column(Integer, default=0)
     file_content: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     payload: Mapped[dict] = mapped_column(JSON_TYPE, nullable=False)
+
+
+class DrawingCandidateRecord(Base):
+    __tablename__ = "drawing_learning_candidates"
+    file_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    payload: Mapped[dict] = mapped_column(JSON_TYPE, nullable=False)
+    content: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+
+
+class LearningSampleRecord(Base):
+    __tablename__ = "manufacturing_learning_samples"
+    file_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    updated_at: Mapped[str] = mapped_column(String(64), index=True)
+    payload: Mapped[dict] = mapped_column(JSON_TYPE, nullable=False)
+
+
+class LearningBenchmarkSourceRecord(Base):
+    __tablename__ = "manufacturing_learning_benchmark_sources"
+    file_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    content: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    content_type: Mapped[str] = mapped_column(String(120), default="")
 
 
 class DatasetMetaRecord(Base):
@@ -485,7 +512,9 @@ def load_store(name: str, default: Any):
                     RateRecord.grade,
                 )
             ).all()
-            return [_rate_to_dict(row) for row in rows] if rows else default
+            sheet_meta = session.get(SystemStateRecord, "sheet_rate_metadata_v153")
+            metadata = sheet_meta.payload if sheet_meta else {}
+            return [{**_rate_to_dict(row), **metadata.get(row.id, {})} for row in rows] if rows else default
 
         if name == "extractions":
             rows = session.scalars(
@@ -526,8 +555,8 @@ def load_store(name: str, default: Any):
     return default
 
 
-def save_store(name: str, data: Any) -> None:
-    with SessionLocal.begin() as session:
+def save_store(name: str, data: Any, *, _session=None, _removed_ids=None) -> None:
+    with (SessionLocal.begin() if _session is None else nullcontext(_session)) as session:
         if name in SYSTEM_STATE_STORES:
             row = session.get(SystemStateRecord, name)
             if row is None:
@@ -561,6 +590,14 @@ def save_store(name: str, data: Any) -> None:
                 if isinstance(item, dict) and item.get("id")
             }
 
+            sheet_keys = ('length_mm','width_mm','thickness_mm','density_kg_m3','sheet_size','sheet_weight_kg','sheet_reference')
+            metadata = {rid: {key: item[key] for key in sheet_keys if item.get(key) is not None}
+                        for rid, item in incoming.items() if item.get('unit') == 'sheet'}
+            state = session.get(SystemStateRecord, 'sheet_rate_metadata_v153')
+            if state is None:
+                session.add(SystemStateRecord(key='sheet_rate_metadata_v153', payload=metadata))
+            else:
+                state.payload = metadata
             existing_ids = set(
                 session.scalars(select(RateRecord.id)).all()
             )
@@ -793,6 +830,11 @@ def save_store(name: str, data: Any) -> None:
                     )
                 )
 
+                session.execute(delete(CostRowRecord).where(
+                    CostRowRecord.owner_type == "quotation_item",
+                    CostRowRecord.owner_id.startswith(f"{item_id}:"),
+                ))
+
                 if isinstance(item.get("items"), list):
                     for line_no, quote_item in enumerate(item["items"], 1):
                         drawing = quote_item.get("drawing") or {}
@@ -877,9 +919,8 @@ def save_store(name: str, data: Any) -> None:
                         rows,
                     )
 
-            existing_ids = set(
-                session.scalars(select(QuotationRecord.id)).all()
-            )
+            existing_ids = (set(session.scalars(select(QuotationRecord.id)).all())
+                            if _removed_ids is None else set(_removed_ids))
 
             for removed_id in existing_ids - incoming_ids:
                 session.execute(
@@ -897,7 +938,8 @@ def save_store(name: str, data: Any) -> None:
                         CostRowRecord.owner_type.in_(
                             ["quotation", "quotation_item"]
                         ),
-                        CostRowRecord.owner_id.like(f"{removed_id}%"),
+                        ((CostRowRecord.owner_type == "quotation") & (CostRowRecord.owner_id == removed_id)) |
+                        ((CostRowRecord.owner_type == "quotation_item") & CostRowRecord.owner_id.startswith(f"{removed_id}:")),
                     )
                 )
             return
@@ -1479,3 +1521,124 @@ def init_database(legacy_data_dir: Path | None = None) -> dict:
         "schema_migration": schema_migration,
         "legacy_migration": migration,
     }
+
+
+def training_sample_exists(file_hash):
+    with SessionLocal() as session:
+        return session.scalar(select(TrainingSampleRecord.id).where(TrainingSampleRecord.file_hash==file_hash).limit(1)) is not None
+
+
+def save_learning_benchmark_source(file_hash, content, mime_type):
+    with SessionLocal.begin() as session:
+        session.merge(LearningBenchmarkSourceRecord(file_hash=file_hash, content=content, content_type=mime_type))
+
+
+def save_learning_sample(record):
+    with SessionLocal.begin() as session:
+        session.merge(LearningSampleRecord(file_hash=record["file_hash"], updated_at=record["updated_at"], payload=record))
+
+
+def get_learning_sample(file_hash):
+    with SessionLocal() as session:
+        row = session.get(LearningSampleRecord, file_hash)
+        return row.payload if row else None
+
+
+def list_learning_samples(limit=200):
+    with SessionLocal() as session:
+        return list(session.scalars(select(LearningSampleRecord.payload).order_by(LearningSampleRecord.updated_at.desc()).limit(limit)))
+
+
+def save_drawing_candidate(record, content, initial_only=False):
+    with SessionLocal.begin() as session:
+        if initial_only:
+            from sqlalchemy.dialects.sqlite import insert
+            session.execute(insert(DrawingCandidateRecord).values(file_hash=record["file_hash"], payload=record, content=content).on_conflict_do_nothing(index_elements=["file_hash"]))
+        else:
+            session.merge(DrawingCandidateRecord(file_hash=record["file_hash"], payload=record, content=content))
+
+
+def drawing_candidates_for_export():
+    with SessionLocal() as session:
+        return [(row.payload, bytes(row.content)) for row in session.scalars(select(DrawingCandidateRecord).order_by(DrawingCandidateRecord.file_hash))]
+
+
+# Production persistence uses Firebase; retain local SQLite for offline development
+# and the existing regression suite. Never fall back to SQLite on Firebase failure.
+if PERSISTENCE_BACKEND == "firebase":
+    from app.firebase_store import repository, PersistenceError
+    DATABASE_CONFIGURED = bool(os.getenv("FIREBASE_PROJECT_ID", "").strip())
+    LOCAL_DATABASE = False
+    DATABASE_ENGINE_FALLBACK = False
+    def load_store(name, default): return repository().load(name, default)
+    def save_store(name, data): return repository().save(name, data)
+    def append_extraction_record(item): return repository().append("extractions", item)
+    def append_review_record(item):
+        repository().append("reviews", item)
+        return len(repository().entries("reviews"))
+    def latest_extraction_by_hash(file_hash): return repository().latest("extractions", file_hash)
+    def latest_review_by_hash(file_hash): return repository().latest("reviews", file_hash)
+    def upsert_training_sample(item, file_content): return repository().training(item, file_content)
+    def training_samples_for_export(): return repository().export_training()
+    def dataset_counts_fast(): return repository().counts()
+    def database_stats(): return repository().stats()
+    def db_ping():
+        try: return repository().ping()
+        except Exception: return False
+    def init_database(legacy_data_dir=None): return repository().init(legacy_data_dir)
+    def save_workspace_session_db(session_id,name,payload,stamp): return repository().session(session_id,name,payload,stamp)
+    def save_workspace_file_db(session_id,file_id,filename,mime_type,role,size_bytes,file_hash,content,stamp): return repository().file(session_id,file_id,filename,mime_type,role,size_bytes,file_hash,content,stamp)
+    def get_workspace_session_db(session_id): return repository().get_session(session_id)
+    def list_workspace_sessions_db():
+        r=repository(); return sorted([r.unpack(x) for x in r.entries("workspace_sessions")], key=lambda x:x["updated_at"], reverse=True)[:100]
+    def get_workspace_file_db(session_id,file_id): return repository().get_file(session_id,file_id)
+    def delete_workspace_session_db(session_id): return repository().delete_session(session_id)
+
+    def save_learning_sample(record):
+        repository().write("learning_samples", record["file_hash"], record, updated_at=record["updated_at"])
+    def get_learning_sample(file_hash):
+        r=repository(); item=r.get("learning_samples",file_hash); return r.unpack(item) if item else None
+    def list_learning_samples(limit=200):
+        r=repository()
+        return r.guard.run(lambda:[r.unpack(s.to_dict()) for s in r.col("learning_samples").order_by("updated_at",direction="DESCENDING").limit(limit).stream(timeout=12,retry=None)])
+    def training_sample_exists(file_hash): return repository().get("training_samples",file_hash) is not None
+    def save_learning_benchmark_source(file_hash, content, mime_type):
+        r=repository()
+        path=r.put_blob("learning_benchmarks",content,mime_type)
+        r.write("learning_benchmark_sources",file_hash,{"content_path":path,"content_type":mime_type})
+
+    def save_drawing_candidate(record, content, initial_only=False):
+        r=repository()
+        path=r.put_blob("drawings",content,record["content_type"])
+        payload={"sample":record,"path":path}
+        if initial_only:
+            from google.api_core.exceptions import AlreadyExists
+            data={"id":record["file_hash"],**r.pack(payload)}
+            try:
+                r.guard.run(lambda:r.ref("drawing_learning_candidates",record["file_hash"]).create(data,timeout=15,retry=None))
+            except AlreadyExists:
+                pass  # Never replace a newer browser review with initial extraction.
+        else:
+            r.write("drawing_learning_candidates",record["file_hash"],payload)
+    def drawing_candidates_for_export():
+        r=repository()
+        result=[]
+        for item in r.entries("drawing_learning_candidates"):
+            data=r.unpack(item)
+            result.append((data["sample"],r.get_blob(data["path"])))
+        return result
+
+
+def mutate_quotations(ids, operation):
+    """Atomic targeted mutation. Callback returns (replacement records, result)."""
+    ids = list(dict.fromkeys(ids))
+    if PERSISTENCE_BACKEND == "firebase":
+        from app.firebase_store import repository
+        return repository().mutate_quotations(ids, operation)
+    with SessionLocal.begin() as session:
+        # Acquire SQLite's writer lock BEFORE reading, including across workers.
+        session.execute(text("BEGIN IMMEDIATE"))
+        current = [row.payload for row in session.scalars(select(QuotationRecord).where(QuotationRecord.id.in_(ids))).all()] if ids else []
+        records, result = operation(current)
+        save_store("quotations", records, _session=session, _removed_ids=ids)
+    return result

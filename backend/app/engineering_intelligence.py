@@ -348,6 +348,65 @@ def _classification_confidence(ai_raw: dict, manufacturing_types: list[str], evi
     return 60 if manufacturing_types else 30
 
 
+def review_fields(ai_raw: dict) -> list[dict]:
+    """Evidence-aware readiness, not a probability of accuracy."""
+    from app.extraction.cloud_providers import is_view_label
+    category=str(ai_raw.get('manufacturing_category') or manufacturing_category(ai_raw, ai_raw.get('engineering_intelligence') or {}))
+    material=ai_raw.get('material') or {}
+    dims=[x for x in ai_raw.get('dimensions') or [] if isinstance(x,dict)]
+    evidence=[x for x in ai_raw.get('evidence') or [] if isinstance(x,dict)]
+    conf=ai_raw.get('confidence') or {}
+    conflicts={_norm(x) for x in ai_raw.get('conflicting_fields') or []}
+    result=[]
+    def add(key,label,value,source='',required=True,aliases=()):
+        present=bool(value) and str(value).strip().casefold() not in {'not detected','unknown','n/a','predicted / review required','engineering drawing','review required','none'}
+        if key=='description' and is_view_label(value): present=False
+        matching=[e for e in evidence if _norm(e.get('field')) in {_norm(key),_norm(label),*(_norm(a) for a in aliases)}]
+        basis=str(source or (matching[0].get('basis') if matching else '') or '')
+        if not present: status='Missing'
+        elif _norm(key) in conflicts or _norm(label) in conflicts or any(_norm(a) in conflicts for a in aliases): status='Conflict'
+        elif re.search(r'filename|candidate|estimate|predict|review|required|assum',basis,re.I): status='Review required'
+        elif re.search(r'calculated|derived|geometry|volume',basis,re.I): status='Calculated — review'
+        elif matching and any(_clamp(e.get('confidence'))>=80 for e in matching): status='Evidence available'
+        else: status='Review required'
+        result.append({'key':key,'label':label,'value':str(value) if present else '', 'status':status,'basis':basis or ('No reliable source recorded' if present else 'Not recovered'),'required':required})
+    def num(key):
+        try:
+            val=float(ai_raw.get(key) or 0)
+            return val if math.isfinite(val) and val>0 else None
+        except (ValueError,TypeError):return None
+    def dim(*labels):
+        wanted={_norm(x) for x in labels}
+        values=set()
+        for row in dims:
+            if _norm(row.get('label')) in wanted:
+                try:
+                    n=float(row.get('value_mm') or 0)
+                    if math.isfinite(n) and n>0:values.add(n)
+                except (ValueError,TypeError):pass
+        return next(iter(values)) if len(values)==1 else None
+    add('drawing_no','Drawing number',ai_raw.get('drawing_no'), 'Filename / review required' if _clamp(conf.get('drawing_no'))<60 else '')
+    add('revision','Revision',ai_raw.get('revision'), 'Filename / review required' if _clamp(conf.get('revision'))<60 else '',False)
+    add('description','Product description',ai_raw.get('description'),ai_raw.get('description_source',''))
+    add('material','Material grade',' '.join(str(material.get(k) or '') for k in ('family','grade','specification')).strip() if isinstance(material,dict) else material,ai_raw.get('material_source',''))
+    add('quantity','Quantity',num('product_quantity'),'Confirm order quantity')
+    add('length_mm','Overall length (mm)',num('length_mm'),aliases=('Length','Overall Length','Overall X'))
+    if category in {'Piping','Turning'}:
+        add('outside_diameter','Outside diameter (mm)',dim('Outside Diameter','Outer Diameter','OD','Tube OD','Pipe OD','Overall Diameter','Maximum Diameter'),aliases=('OD','Diameter'))
+        add('inside_diameter','Inside diameter (mm)',dim('Inside Diameter','Inner Diameter','ID','Tube ID','Pipe ID','Bore Diameter'),required=category=='Piping',aliases=('ID','Bore'))
+        if category=='Piping':add('developed_length','Developed length (mm)',dim('Developed Length','Centerline Length','Centreline Length','Cut Length'),required=True)
+    else:
+        add('width_mm','Overall width (mm)',num('width_mm'),aliases=('Width','Overall Width','Overall Y'))
+    if category in {'Piping','Sheet Metal','Plate Fabrication','Pressure Vessel & Tank'} or num('thickness_mm'):
+        add('thickness_mm','Wall / material thickness (mm)',num('thickness_mm'),ai_raw.get('thickness_basis',''),aliases=('Thickness','Wall Thickness'))
+    add('weight_kg','Finished weight (kg)',num('weight_kg'),ai_raw.get('weight_source',''),aliases=('Weight','Mass'))
+    if category in {'Assembly','Structural Fabrication'}:
+        add('assembly_parts','Component BOM',len(ai_raw.get('assembly_parts') or []) or None,'Component extraction — review')
+    if category=='Sheet Metal':add('flat_pattern','Flat pattern / blank size',dim('Flat Pattern Length','Blank Length','Developed Length'),required=True)
+    if category=='Pressure Vessel & Tank':add('pressure','Design pressure / code',ai_raw.get('design_pressure'),required=True)
+    return result
+
+
 def _completeness(ai_raw: dict, classification_confidence: int, rows: list[Any] | None = None) -> dict:
     confidence = ai_raw.get("confidence") or {}
     if not isinstance(confidence, dict):
@@ -372,6 +431,12 @@ def _completeness(ai_raw: dict, classification_confidence: int, rows: list[Any] 
     ]
     engineering_score = sum(weight for passed, weight in weighted if passed)
     engineering_score = _clamp(engineering_score - min(20, len(uncertain) * 3))
+    field_review=review_fields(ai_raw)
+    required=[f for f in field_review if f['required']]
+    # Availability is not verification; placeholders, AI suggestions and
+    # conflict fields cannot count as evidence-backed measurements.
+    supported=sum(f['status']=='Evidence available' for f in required)
+    engineering_score=min(engineering_score,round(100*supported/max(1,len(required))))
 
     rate_coverage = 0
     row_confidence_scores: list[int] = []
@@ -406,6 +471,7 @@ def _completeness(ai_raw: dict, classification_confidence: int, rows: list[Any] 
     ) if rows else _clamp(0.55 * extraction_confidence + 0.45 * classification_confidence)
 
     review_required = list(uncertain)
+    review_required.extend(f"{f['label']}: {f['status']}" for f in required if f['status'] != "Evidence available")
     if not material_ok:
         review_required.append("Material / grade is not confirmed.")
     if not dimensions:
@@ -426,6 +492,7 @@ def _completeness(ai_raw: dict, classification_confidence: int, rows: list[Any] 
 
     return {
         "engineering_data": engineering_score,
+        "field_review": field_review,
         "cost_confidence": cost_confidence,
         "classification_confidence": classification_confidence,
         "rate_coverage": rate_coverage,
@@ -484,7 +551,6 @@ def enrich_engineering_intelligence(
     manufacturing_types = _manufacturing_types(data, text_norm, document_type, part_form)
     evidence = _evidence(data, document_type, part_form, manufacturing_types)
     classification_confidence = _classification_confidence(data, manufacturing_types, evidence)
-    completeness = _completeness(data, classification_confidence, rows)
 
     primary = str(data.get("primary_manufacturing_type") or "").strip()
     if not primary:
@@ -494,6 +560,13 @@ def enrich_engineering_intelligence(
     if not process_route:
         process_route = manufacturing_types.copy()
 
+    data['part_form']=part_form
+    data['primary_manufacturing_type']=primary
+    data['evidence']=evidence
+    canonical_categories={'Review Required','Sheet Metal','Piping','CNC Machining','Turning','Structural Fabrication','Plate Fabrication','Pressure Vessel & Tank','Casting','Forging','Extrusion','Additive Manufacturing','Standard Components','Assembly'}
+    if (data.get('manufacturing_category') not in canonical_categories or data.get('manufacturing_category') == 'Review Required') and not (data.get('manual_review_fields') or {}).get('manufacturing_category'):
+        data['manufacturing_category']=manufacturing_category(data, {'part_form':part_form,'primary_manufacturing_type':primary})
+    completeness = _completeness(data, classification_confidence, rows)
     intelligence = {
         "document_type": document_type,
         "primary_manufacturing_type": primary,

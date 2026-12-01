@@ -1,0 +1,12 @@
+import test from 'node:test';import assert from 'node:assert/strict';
+import {reviewMaterialBasis,repairMissingMaterialQuantity} from '../lib/reviewCosting.ts';
+import {registerHooks} from 'node:module';
+const hook=registerHooks({resolve(s,c,n){try{return n(s,c)}catch(e){if(e.code==='ERR_MODULE_NOT_FOUND'&&s.startsWith('./')&&!/\.[a-z]+$/i.test(s))return n(s+'.ts',c);throw e}}});
+const {preserveCostSheetMaterialRow}=await import('../lib/costSheetReview.ts');hook.deregister();
+const drawing={description:'Machined block',material:'SS316',quantity:1,weight_kg:5.684,thickness_mm:0};
+const raw={manufacturing_category:'CNC Machining',weight_source:'cad_solid_volume',weight_kg:5.684,cad_geometry:{part_count:1,volume_mm3:5.684e9/7980},stock_role_conflicts:['stock_length_mm']};
+const row={id:'reviewed-raw-material',category:'MATERIAL',item:'SS316',unit:'kg',rate:380,costingQty:0,cost:0};
+test('independent CAD mass costs a single part despite unavailable stock length',()=>{const d=raw;const next=repairMissingMaterialQuantity([row],d,drawing,'CNC Machining','Complete manufacturing');assert.equal(next[0].costingQty,5.684);assert.equal(next[0].cost,5.684*380);assert.equal(next[0].rate,380);assert.equal(repairMissingMaterialQuantity(next,d,drawing,'CNC Machining','Complete manufacturing'),next)});
+test('missing quantity repair excludes assemblies, purchased components and manual quantities',()=>{for(const [r,d,cat,scope] of [[[row],{...raw,assembly_weight_includes_purchased_parts:true},'CNC Machining','Complete manufacturing'],[[row],raw,'Assembly','Complete manufacturing'],[[{...row,manualQuantity:true}],raw,'CNC Machining','Complete manufacturing'],[[row],raw,'CNC Machining','Welding only'],[[row,{...row,id:'bom-purchase-a',category:'OTHER',costingQty:2}],raw,'CNC Machining','Complete manufacturing']])assert.equal(repairMissingMaterialQuantity(r,d,drawing,cat,scope),r)});
+test('previous automatic zero cannot overwrite newly calculated quantity',()=>{const d={...raw,stock_role_conflicts:[],weight_source:'drawing_stated',drawing_stated_weight_kg:5.684};const next={...row,costingQty:5.684,cost:5.684*380};assert.equal(preserveCostSheetMaterialRow([row],[next],d,d,drawing,drawing)[0].costingQty,5.684)});
+test('non-stock single casting and additive weight can be provisional',()=>{for(const category of ['Casting','Additive Manufacturing'])assert.equal(reviewMaterialBasis({weight_source:'drawing_stated',drawing_stated_weight_kg:5.684},drawing,category,8000).kg,5.684)});

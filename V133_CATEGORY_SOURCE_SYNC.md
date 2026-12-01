@@ -1,0 +1,9 @@
+# V133 — Category and source synchronization
+
+Based on V132. Existing history, Firebase, quotation workflow and UI theme retained. All thirteen existing manufacturing categories are available in Drawing Review. A stale Review Required category no longer masks a known form, process or unambiguous product-name prediction; genuinely ambiguous sources still require review. Clearing an old category filter is an explicit action. Manual category selections remain authoritative.
+
+For normal Analyze, a straight two-ended tube with fully verified printed geometry, weight and identity can bypass optional slow OCR/cloud stages. Force Reanalyze retains the existing full AI route. Other file types retain their prior extraction routes. Recovered title identity carries confidence, and frontend normalization no longer substitutes assembly mass for tube purchasing mass. Missing wall thickness/ID remain unconfirmed. Negative wall thickness is not accepted.
+
+Tests: 93 frontend tests, 76 selected backend tests including actual authorized PID 15996 PDF through FastAPI HTTP upload. The source PDF is not packaged. Set V132_TEST_DRAWING to an authorized local PDF path to rerun the fixture tests. Local Tesseract was available in the test environment. Core TypeScript strict check passed. Full frontend release build was blocked by unavailable offline dependency undici-types 6.21.0. Live cloud and browser verification remain outstanding.
+
+Update frontend and backend together, preserve existing environment files. Use a new quotation for the initial regression test; normal Analyze takes the verified fast route. GET /api/health should show extraction_pipeline_version v133-category-source-sync. If a different version appears, the frontend is still connected to an older backend. Do not share API keys or private drawings with unauthorized cloud services.
