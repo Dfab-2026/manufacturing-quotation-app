@@ -33,6 +33,7 @@ from app.db import (
     latest_extraction_by_hash,
     load_store,
     mutate_quotations,
+    mutate_rate_db,
     save_store,
     training_samples_for_export,
     upsert_training_sample,
@@ -53,6 +54,7 @@ from typing import Literal
 from concurrent.futures import ThreadPoolExecutor
 from time import perf_counter, monotonic
 from threading import Lock
+from functools import wraps
 import base64
 import importlib
 import json
@@ -76,7 +78,7 @@ from app.access_control import gateway_required, gateway_decision
 from starlette.concurrency import run_in_threadpool
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from pypdf import PdfReader
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
@@ -273,6 +275,8 @@ def _repair_default_rates(existing_rates: list[dict] | None) -> tuple[list[dict]
             changed += 1
             continue
 
+        if row.get("user_edited"):
+            continue
         if upgrade_starter(row):
             changed += 1
         # Preserve approved/manual positive prices. Only repair missing/zero values.
@@ -565,6 +569,7 @@ class RateItem(BaseModel):
     sheet_size: Literal["Full", "Half", "Quarter", "Custom"] | None = None
     sheet_weight_kg: float | None = None
     sheet_reference: str | None = None
+    user_edited: bool = False
 
 
 class Row(BaseModel):
@@ -583,6 +588,7 @@ class Row(BaseModel):
     manualQuantity: bool | None = None
     stockUnitWeightKg: float | None = Field(default=None, gt=0)
     stockCapacity: int | None = Field(default=None, gt=0)
+    manualStockSelection: bool | None = None
     stockOrderQty: int | None = Field(default=None, gt=0)
 
 
@@ -5147,7 +5153,8 @@ def get_rates(response: Response):
     except Exception as exc:
         print(f"[WORKBOOK RATE SYNC WARNING] {type(exc).__name__}")
     repaired, _ = ensure_default_rates()
-    return repaired
+    commercial_settings = {**defaults_settings(), **load("settings", defaults_settings())}
+    return [{**r, "price": commercial_settings[COMMERCIAL_SETTING_FIELDS[r["id"]]]} if r.get("id") in COMMERCIAL_SETTING_FIELDS else r for r in repaired]
 
 
 @app.post("/api/rates/apply-workbook", response_model=list[RateItem])
@@ -5329,105 +5336,66 @@ def _find_rate_for_sync(
     return None
 
 
+_rate_write_lock = Lock()
+
+def serialized_rate_write(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with _rate_write_lock:
+            return fn(*args, **kwargs)
+    return wrapped
+
+COMMERCIAL_SETTING_FIELDS = {"COMM-WASTE": "material_wastage_pct", "COMM-OH": "overhead_pct", "COMM-MARKUP": "markup_pct"}
+
 @app.post("/api/rates/sync-row")
+@serialized_rate_write
 def sync_rate_from_cost_sheet(value: RateSyncReq):
-    require_cloud_master("rates", [])
     row = value.row
     category = _normalized_rate_category(row.category)
-
+    unit = row.unit.strip()
+    if not unit or not math.isfinite(row.rate) or row.rate < 0:
+        raise HTTPException(422, "Enter a valid rate and unit")
     if category == "MATERIAL":
         name = value.material_family.strip() or row.item.strip() or "Material"
-        grade = " / ".join(
-            part
-            for part in [
-                value.material_grade.strip(),
-                value.material_specification.strip(),
-            ]
-            if part
-        )
+        grade = " / ".join(part for part in [value.material_grade.strip(), value.material_specification.strip()] if part)
     else:
-        name = row.item.strip() or "Unnamed Cost Item"
+        name = row.item.strip()
         grade = ""
-
-    existing = None
-
-    if row.rateId:
-        candidate = rate_by_id(row.rateId)
-
-        if candidate:
-            same_category = candidate.get("category") == category
-            same_name = str(candidate.get("name", "")).casefold().strip() == name.casefold().strip()
-            same_grade = (
-                category != "MATERIAL"
-                or str(candidate.get("grade", "")).casefold().strip() == grade.casefold().strip()
-            )
-
-            if same_category and same_name and same_grade:
-                existing = candidate
-
-    if existing is None:
-        existing = _find_rate_for_sync(category, name, grade)
-
-    all_rates = rates_list()
-
-    if existing:
-        rate_id = str(existing["id"])
-        index = next(
-            i
-            for i, saved in enumerate(all_rates)
-            if saved.get("id") == rate_id
-        )
-
-        saved = all_rates[index]
-
-        item = {
-            **saved,
-            "category": category,
-            "name": name,
-            "grade": grade,
-            "unit": row.unit.strip() or saved.get("unit", "job"),
-            "price": max(0.0, float(row.rate or 0)),
-            "active": True,
-            "updated_at": now(),
-        }
-
-        all_rates[index] = item
+    if not name:
+        raise HTTPException(422, "Enter an item name")
+    rate_id = row.rateId
+    all_rates = None
+    if not rate_id:
+        all_rates = require_cloud_master("rates", [])
+        same = lambda a,b: str(a or '').strip().casefold() == str(b or '').strip().casefold()
+        matches = [r for r in all_rates if r.get("category") == category and same(r.get("unit"),unit) and ((same(r.get("name"), name) and same(r.get("grade"),grade)) or same(f'{r.get("name", "")} — {r.get("grade", "")}', row.item))]
+        if len(matches) > 1 or (matches and not matches[0].get("active", True)):
+            raise HTTPException(409, "Select an active, unambiguous master rate first")
+        rate_id = matches[0]['id'] if matches else None
+    if rate_id:
+        def transform(existing):
+            if not existing or not existing.get("active", True) or existing.get("category") != category or str(existing.get("unit", "")).strip().casefold() != unit.casefold():
+                raise HTTPException(409, "Linked master rate is missing, inactive or has a different unit; select the correct master first")
+            return {**existing, "price": float(row.rate), "updated_at": now(), "user_edited": True}
+        item = persist_rate_edit(rate_id, transform)
     else:
-        rate_id = "RATE-AUTO-" + uuid.uuid4().hex[:10].upper()
-
-        item = {
-            "id": rate_id,
-            "category": category,
-            "name": name,
-            "grade": grade,
-            "unit": row.unit.strip() or "job",
-            "price": max(0.0, float(row.rate or 0)),
-            "critical_score": _default_rate_critical(category),
-            "active": True,
-            "notes": "Auto-added from costing sheet",
-            "updated_at": now(),
-        }
-
-        all_rates.append(item)
-
-    save("rates", all_rates)
-
+        if category == "MATERIAL" and unit.casefold() in {"sheet", "bar", "length"}:
+            raise HTTPException(422, "Select a stock master with dimensions before editing its price")
+        if category == "MATERIAL" and not grade:
+            raise HTTPException(422, "Confirm the material grade before creating a master rate")
+        item = {"id": "RATE-AUTO-" + uuid.uuid4().hex[:10].upper(), "category": category, "name": name, "grade": grade, "unit": unit, "price": float(row.rate), "critical_score": _default_rate_critical(category), "active": True, "notes": "Auto-added from costing sheet", "updated_at": now(), "user_edited": True}
+        save("rates", [*(all_rates or []), item])
     row.category = category
-    row.rateId = rate_id
+    row.rateId = item["id"]
     row.rateSource = "Rate Master"
-    row.criticalScore = int(
-        item.get("critical_score", _default_rate_critical(category))
-    )
-    row.rate = float(item.get("price", row.rate))
+    row.criticalScore = int(item.get("critical_score", 50))
+    row.rate = float(item["price"])
     row.cost = row.costingQty * row.rate
-
-    return {
-        "row": row,
-        "rate": item,
-    }
+    return {"row": row, "rate": item}
 
 
 @app.post("/api/rates", response_model=RateItem)
+@serialized_rate_write
 def add_rate(value: RateItem):
     rows = require_cloud_master("rates", default_rate_items())
     try:
@@ -5445,26 +5413,57 @@ def add_rate(value: RateItem):
     return item
 
 
-@app.put("/api/rates/{rate_id}", response_model=RateItem)
-def update_rate(rate_id: str, value: RateItem):
-    rows = require_cloud_master("rates", default_rate_items())
-    index = next((i for i, r in enumerate(rows) if r.get("id") == rate_id), None)
-    if index is None:
-        raise HTTPException(status_code=404, detail="Rate not found")
+def persist_rate_edit(rate_id, transform, write_setting=True):
     try:
-        item = normalize_sheet(value.model_dump(exclude_none=True))
-        if item.get("unit") == "sheet" and item.get("category") == "MATERIAL" and not item.get("sheet_weight_kg"):
-            raise ValueError("Sheet rate requires length, width, thickness and density")
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    item["id"] = rate_id
-    item["updated_at"] = now()
-    rows[index] = item
-    save("rates", rows)
+        item = mutate_rate_db(rate_id, transform, COMMERCIAL_SETTING_FIELDS.get(rate_id), defaults_settings(), write_setting)
+    except (HTTPException, QuotaPaused):
+        raise
+    except Exception as exc:
+        raise HTTPException(503, "Rate database save was not confirmed; retry after checking the database connection.") from exc
+    _HOT_CACHE.pop('rates', None)
+    if rate_id in COMMERCIAL_SETTING_FIELDS:
+        _HOT_CACHE.pop('settings', None)
     return item
 
 
+RATE_EDIT_FIELDS = {"name", "grade", "unit", "price", "critical_score", "active", "notes", "length_mm", "width_mm", "thickness_mm", "density_kg_m3", "sheet_size"}
+
+
+def _edit_rate(rate_id, patch):
+    def transform(previous):
+        if previous is None:
+            raise HTTPException(404, "Rate not found")
+        try:
+            values = {**previous, **patch, "id": rate_id, "user_edited": True, "updated_at": now()}
+            item = normalize_sheet(RateItem.model_validate(values).model_dump(exclude_none=True))
+            if not item['name'].strip() or not item['unit'].strip() or (item['category'] == 'MATERIAL' and not item['grade'].strip()) or not math.isfinite(item['price']):
+                raise ValueError('Enter a valid name, unit, material grade and price')
+            if item.get("unit") == "sheet" and item.get("category") == "MATERIAL" and not item.get("sheet_weight_kg"):
+                raise ValueError("Sheet rate requires length, width, thickness and density")
+            if rate_id in COMMERCIAL_SETTING_FIELDS and (item['category'] != 'COMMERCIAL' or item['unit'] != '%' or item['name'] != previous['name']):
+                raise ValueError('Built-in commercial formula names and percentage units are fixed')
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return item
+    return persist_rate_edit(rate_id, transform, write_setting="price" in patch)
+
+
+@app.put("/api/rates/{rate_id}", response_model=RateItem)
+@serialized_rate_write
+def update_rate(rate_id: str, value: RateItem):
+    return _edit_rate(rate_id, value.model_dump(exclude_none=True))
+
+
+@app.patch("/api/rates/{rate_id}", response_model=RateItem)
+@serialized_rate_write
+def patch_rate(rate_id: str, patch: dict):
+    if not patch or set(patch) - RATE_EDIT_FIELDS:
+        raise HTTPException(422, "Select valid editable rate fields")
+    return _edit_rate(rate_id, patch)
+
+
 @app.delete("/api/rates/{rate_id}")
+@serialized_rate_write
 def delete_rate(rate_id: str):
     rows = require_cloud_master("rates", default_rate_items())
     new_rows = [r for r in rows if r.get("id") != rate_id]

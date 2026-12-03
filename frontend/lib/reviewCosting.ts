@@ -406,11 +406,12 @@ export function applyStockPricing(rows:CostRow[],input:AIExtraction,drawing:Draw
    return [{rate,capacity,stockKg,allocated,purchase,amount:allocated*rate.price}];
  }).sort((a,b)=>a.amount-b.amount||a.purchase-b.purchase||a.rate.id.localeCompare(b.rate.id));
  const matchingOverride=old.stockUnitWeightKg&&(old.manualQuantity||manualRate)?options.find(o=>o.rate.id===old.rateId&&o.rate.unit===old.unit&&`${o.rate.name} — ${o.rate.grade}`===old.item):undefined;
- const best=matchingOverride||options[0];if(!best)return fallback();
+ const explicitlySelected=old.manualStockSelection?options.find(o=>o.rate.id===old.rateId&&o.rate.unit===old.unit):undefined;
+ const best=matchingOverride||explicitlySelected||options[0];if(!best)return fallback();
  const {rate,capacity,stockKg,allocated}=best;
  const price=matchingOverride&&manualRate?old.rate:rate.price;
  const costingQty=matchingOverride&&old.manualQuantity?old.costingQty:allocated;
- const row:CostRow={id:'ai-material-stock',category:'MATERIAL',item:`${rate.name} — ${rate.grade}`,unit:rate.unit,rate:price,rateId:rate.id,costingQty,cost:costingQty*price,confidence:'Estimated',criticalScore:rate.critical_score,stockUnitWeightKg:stockKg,stockCapacity:capacity,stockOrderQty:quantity, ...(matchingOverride&&old.manualQuantity?{manualQuantity:true}:{}),drawingQty:`${quantity} pc · ${capacity} pc/${rate.unit} · ${Math.ceil(quantity/capacity)} stock to buy${weightPricedSheet?` · ${pieceWeight.toFixed(3)} kg/pc`:""}`,rateSource:matchingOverride&&manualRate?old.rateSource:weightPricedSheet?"Rate Master · reviewed weight × sheet price / sheet weight · 3 mm fit gap; offcuts excluded":'Rate Master · allocated stock cost · 3 mm gap · provisional offcut reuse; verify stock/finish'};
+ const row:CostRow={id:'ai-material-stock',category:'MATERIAL',item:`${rate.name} — ${rate.grade}`,unit:rate.unit,rate:price,rateId:rate.id,costingQty,cost:costingQty*price,confidence:'Estimated',criticalScore:rate.critical_score,stockUnitWeightKg:stockKg,stockCapacity:capacity,stockOrderQty:quantity, ...(explicitlySelected?{manualStockSelection:true}:{}), ...(matchingOverride&&old.manualQuantity?{manualQuantity:true}:{}),drawingQty:`${quantity} pc · ${capacity} pc/${rate.unit} · ${Math.ceil(quantity/capacity)} stock to buy${weightPricedSheet?` · ${pieceWeight.toFixed(3)} kg/pc`:""}`,rateSource:matchingOverride&&manualRate?old.rateSource:weightPricedSheet?"Rate Master · reviewed weight × sheet price / sheet weight · 3 mm fit gap; offcuts excluded":'Rate Master · allocated stock cost · 3 mm gap · provisional offcut reuse; verify stock/finish'};
  if(JSON.stringify(row)===JSON.stringify(old))return rows;
  return rows.map(r=>r===old?row:r);
 }

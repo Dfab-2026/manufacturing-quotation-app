@@ -214,6 +214,49 @@ class Repository:
             if name=='rates':
                 self.cache.put('master:rates',sorted(data,key=lambda x:(x.get('category',''),x.get('name',''),x.get('grade',''))),disk=True)
                 self.master_fallbacks.pop('rates',None)
+    def mutate_rate(self, rate_id, transform, setting_field=None, defaults=None, write_setting=True):
+        """A rate edit touches one compressed document, not the whole catalogue.
+        Commercial formula prices and Settings are committed in the same transaction.
+        """
+        from google.cloud import firestore
+        with LOCK, self.cache_lock:
+            @firestore.transactional
+            def change(transaction):
+                ref = self.ref('rates', rate_id)
+                snapshot = ref.get(transaction=transaction, timeout=12, retry=None)
+                old_record = snapshot.to_dict() if snapshot.exists else None
+                previous = self.unpack(old_record) if old_record else None
+                item = transform(previous)
+                settings = None
+                if setting_field:
+                    settings_ref = self.ref('state', 'settings')
+                    snap = settings_ref.get(transaction=transaction, timeout=12, retry=None)
+                    settings = {**(defaults or {}), **(self.unpack(snap.to_dict()) if snap.exists else {})}
+                    if write_setting:
+                        settings[setting_field] = item['price']
+                    else:
+                        item['price'] = settings[setting_field]
+                raw = _json(item)
+                compressed = gzip.compress(raw, mtime=0)
+                packed = {'gzip_json': compressed} if len(compressed) < len(raw) else {'json': raw.decode()}
+                meta = {key: old_record[key] for key in ('position','created_at','file_hash') if old_record and key in old_record}
+                transaction.set(ref, {'id': rate_id, **meta, **packed})
+                if settings is not None and write_setting:
+                    transaction.set(settings_ref, {'id': 'settings', **self.pack(settings)})
+                return previous, item, settings
+            previous, item, settings = self.guard.run(lambda: change(self.db.transaction()))
+            baseline = self.cache.get('master:rates', disk=True)
+            if baseline and isinstance(baseline[1], list) and any(r.get('id') == rate_id and r == previous for r in baseline[1]):
+                updated = [item if r.get('id') == rate_id else r for r in baseline[1]]
+                self.cache.put('master:rates', sorted(updated, key=lambda r:(r.get('category',''),r.get('name',''),r.get('grade',''))), disk=True, stamp=baseline[0])
+            else:
+                self.cache.remove('master:rates', disk=True)
+            if settings is not None:
+                self.cache.put('master:settings', settings, disk=True)
+                self.master_fallbacks.pop('settings', None)
+            self.master_fallbacks.pop('rates', None)
+            return item
+
     def mutate_quotations(self, ids, operation):
         from google.cloud import firestore
         self.guard.check()

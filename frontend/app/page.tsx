@@ -73,7 +73,7 @@ const DFM_HISTORY_KEY = "dfab-dfm-history-v080";
 const BOM_HISTORY_KEY = "dfab-bom-history-v080";
 const QUOTE_HISTORY_CACHE_KEY = "dfab-quotation-history-cache-v036";
 const QUOTE_HISTORY_DELETED_KEY = "dfab-quotation-history-deleted-v038";
-const COMMERCIAL_DEFAULTS_MIGRATION_KEY = "dfab-commercial-defaults-v045";
+
 type ArtifactJobState = "processing" | "ready" | "review" | "attention" | "failed";
 
 
@@ -1540,6 +1540,8 @@ export default function Page() {
   const [analysis, setAnalysis] = useState<AnalysisResponse | null>(null);
   const [drawing, setDrawing] = useState<DrawingDetails | null>(null);
   const [rows, setRows] = useState<CostRow[]>([]);
+  const liveRowsRef = useRef<CostRow[]>([]);
+  liveRowsRef.current = rows;
   const [summary, setSummary] = useState<QuoteSummary>(emptySummary);
   const [finalPriceOverride, setFinalPriceOverride] = useState<number | null>(null);
   const [commercialAmountOverrides, setCommercialAmountOverrides] = useState<CommercialAmountOverrides>({
@@ -1649,7 +1651,10 @@ export default function Page() {
   const [historyDeleting, setHistoryDeleting] = useState(false);
   const historyDeleteLock = useRef(false);
   const [deleteArtifactTarget, setDeleteArtifactTarget] = useState<{ kind: "workspace" | "dfm" | "bom"; id: string; label: string } | null>(null);
-  const [pendingRateMasterSave, setPendingRateMasterSave] = useState<{ row: CostRow; rate: number } | null>(null);
+  const rateDrafts = useRef<Record<string, {value:RateItem; patch:Partial<RateItem>}>>({});
+  const [rateDraftView,setRateDraftView] = useState<Record<string,RateItem>>({});
+  const savingRateDrafts = useRef(new Set<object>());
+  const commercialDrafts = useRef<Record<string,string>>({});
   const [revisionSourceQuoteId, setRevisionSourceQuoteId] = useState("");
 
   const [rateTab, setRateTab] = useState<RateTab>("MATERIAL");
@@ -1814,32 +1819,15 @@ export default function Page() {
   const refresh = useCallback(async () => {
     // Load each resource independently. Quotation History has its own fast path
     // so opening History never waits for settings/rates/dataset endpoints.
-    let settingsSource="live";
     const results = await Promise.allSettled([
-      api.getSettings(source=>{settingsSource=source;}),
+      api.getSettings(),
       api.getRates(setRateCloudStatus),
       api.getRateCatalog(),
       api.getDatasetStats()
     ]);
 
     if (results[0].status === "fulfilled") {
-      const loadedSettings = results[0].value;
-      let nextSettings = loadedSettings;
-      try {
-        if (settingsSource!=="cached" && !localStorage.getItem(COMMERCIAL_DEFAULTS_MIGRATION_KEY)) {
-          nextSettings = {
-            ...loadedSettings,
-            material_wastage_pct: Number(loadedSettings.material_wastage_pct || 10),
-            overhead_pct: 20,
-            markup_pct: Number(loadedSettings.markup_pct ?? 40)
-          };
-          localStorage.setItem(COMMERCIAL_DEFAULTS_MIGRATION_KEY, "1");
-          void api.saveSettings(nextSettings).catch(() => {
-            try { localStorage.removeItem(COMMERCIAL_DEFAULTS_MIGRATION_KEY); } catch {}
-          });
-        }
-      } catch {}
-      setSettings(nextSettings);
+      setSettings(results[0].value);
     }
     if (results[1].status === "fulfilled") setRates(results[1].value);
     else setRateCloudStatus("unavailable");
@@ -3410,6 +3398,7 @@ export default function Page() {
     };
 
     let appliedMaterialRow = nextMaterialRow;
+    let masterSaved = false;
 
     // A quotation-entered material ₹/kg rate is also a reusable Rate Master value.
     // Reuse the existing sync endpoint so material family + grade/spec stay consistent
@@ -3421,6 +3410,7 @@ export default function Page() {
           analysis?.ai_raw?.material
         );
         appliedMaterialRow = synced.row;
+        masterSaved = true;
         setRates((current) => {
           const index = current.findIndex((rate) => rate.id === synced.rate.id);
           if (index < 0) return [...current, synced.rate];
@@ -3441,7 +3431,7 @@ export default function Page() {
     await recalc(nextRows);
     setShowMaterialCalculator(false);
     setMaterialCalculatorMissing([]);
-    setMsg(`Material calculated: ${totalWeightKg.toFixed(3)} kg × ${money(materialCalculator.pricePerKg)}/kg = ${money(totalWeightKg * materialCalculator.pricePerKg)}. Rate Master synced automatically.`);
+    setMsg(`Material calculated: ${totalWeightKg.toFixed(3)} kg × ${money(materialCalculator.pricePerKg)}/kg = ${money(totalWeightKg * materialCalculator.pricePerKg)}. ${masterSaved ? "Rate Master saved." : "Rate Master not saved; retry the rate edit."}`);
   };
 
   const categoryReviewBlocked = () => Boolean(
@@ -3634,6 +3624,7 @@ export default function Page() {
       rate: Math.max(0, Number(row.rate || 0)),
       cost: Math.max(0, Number(row.costingQty || 0)) * Math.max(0, Number(row.rate || 0))
     }));
+    liveRowsRef.current = updated;
     setRows(updated);
     const costsChanged = updated.length !== rows.length || updated.some(row=>{const previous=rows.find(old=>old.id===row.id);return !previous || previous.costingQty!==row.costingQty || previous.rate!==row.rate || previous.category!==row.category;});
     if (!overrides && costsChanged) setFinalPriceOverride(null);
@@ -3721,8 +3712,23 @@ export default function Page() {
   };
 
 
-  const updateCommercialPercent = async (field: "material_wastage_pct" | "overhead_pct" | "markup_pct", rawValue: string) => {
+  const updateCommercialPercent = async (field: "material_wastage_pct" | "overhead_pct" | "markup_pct", rawValue: string, commit = false) => {
     const pct = Math.max(0, Number(rawValue) || 0);
+    if (commit) {
+      if (!rawValue.trim() || !Number.isFinite(Number(rawValue)) || Number(rawValue)<0) {setMsg("Enter a valid percentage.");return;}
+      const id = {material_wastage_pct:"COMM-WASTE",overhead_pct:"COMM-OH",markup_pct:"COMM-MARKUP"}[field];
+      if (commercialDrafts.current[field]===undefined) return;
+      if (settings?.[field]===pct) {delete commercialDrafts.current[field];return;}
+      try {
+        const saved = await api.patchRate(id,{price:pct});
+        setRates(current=>current.map(rate=>rate.id===id?saved:rate));
+        setSettings(current=>current?{...current,[field]:pct}:current);
+        if(commercialDrafts.current[field]===rawValue)delete commercialDrafts.current[field];
+        setMsg("Commercial rate saved to Rate Master and Settings.");
+      } catch(error) {setMsg(`Commercial rate NOT saved: ${error instanceof Error?error.message:"Retry the edit"}`);}
+      return;
+    }
+    commercialDrafts.current[field]=rawValue;
     const nextOverrides = { ...commercialAmountOverrides };
     if (field === "material_wastage_pct") nextOverrides.material_wastage = null;
     if (field === "overhead_pct") nextOverrides.overhead = null;
@@ -4271,6 +4277,7 @@ export default function Page() {
     if(current.stockUnitWeightKg && ((field==="unit" && edited.unit!==current.unit)||(field==="category" && edited.category!=="MATERIAL"))){setMsg("Stock unit is determined by the selected stock size. Edit material geometry instead.");return;}
     if(field==="costingQty" && (edited.category==="MATERIAL"||edited.id.startsWith("review-feature-")||edited.id.startsWith("bom-purchase-auto-")||edited.id==="reviewed-raw-material")) edited.manualQuantity=true;
     if(field==="rate"&&!edited.rateId)edited.rateSource="Manual Override";
+    if(field==="rate"&&edited.stockUnitWeightKg)edited.manualStockSelection=true;
     if (field === "item") {
       const candidates = rates.filter(rate => rate.active && rate.category === current.category && rateChoiceLabel(rate) === edited.item);
       const selectedRate = candidates.length === 1 ? candidates[0] : undefined;
@@ -4300,26 +4307,26 @@ export default function Page() {
       }
     }
 
+    if (["item","category","unit"].includes(field) && edited[field as "item"|"category"|"unit"] !== current[field as "item"|"category"|"unit"]) {edited.rateId=null;edited.rateSource="Manual Override";}
     const nextRows = rows.map((row) => row.id === edited.id ? edited : row);
 
-    // Always recalculate the quotation immediately after any editable cost-cell
-    // change. This keeps line cost, direct cost and selling price in sync even
-    // before the user decides whether a newly entered rate belongs in Rate Master.
-    await recalc(nextRows, costOverrides);
-
     if (field === "rate") {
-      const previousRate = Number(event.oldValue || 0);
-      const nextRate = Math.max(0, Number(edited.rate || 0));
-      const isNewMissingRate = previousRate <= 0 && nextRate > 0 && !edited.rateId;
-
-      edited.rateSource = edited.rateId ? edited.rateSource : "Manual Override";
-      edited.criticalScore = edited.rateId ? edited.criticalScore : 100;
-
-      if (isNewMissingRate) {
-        setPendingRateMasterSave({ row: edited, rate: nextRate });
-        return;
+      const calculating = recalc(nextRows, costOverrides);
+      try {
+        const synced = await api.syncCostRowRate(edited, analysis?.ai_raw?.material);
+        await calculating;
+        setRates(current => current.some(r => r.id === synced.rate.id) ? current.map(r => r.id === synced.rate.id ? synced.rate : r) : [...current, synced.rate]);
+        const latest=liveRowsRef.current;
+        if (latest.some(row=>row.id===edited.id && row.rate===edited.rate && row.item===edited.item && row.unit===edited.unit)) {
+          await recalc(latest.map(row => row.id === edited.id ? {...row,rateId:synced.rate.id,rateSource:"Rate Master",criticalScore:synced.row.criticalScore,...(row.stockUnitWeightKg?{manualStockSelection:true}:{})} : row.rateId === synced.rate.id && row.unit === synced.row.unit && !row.rateSource.startsWith("Manual Override") ? {...row, rate: synced.row.rate, cost: row.costingQty * synced.row.rate, rateSource: "Rate Master"} : row), costOverrides);
+        }
+        setMsg("Quotation rate and Rate Master saved.");
+      } catch (error) {
+        setMsg(`Quotation rate changed locally; Rate Master NOT saved: ${error instanceof Error ? error.message : "retry the rate edit"}`);
       }
+      return;
     }
+    await recalc(nextRows, costOverrides);
 
     if (field === "category") {
       setMsg("Cost row updated.");
@@ -4764,38 +4771,6 @@ export default function Page() {
     } finally { historyDeleteLock.current = false; setHistoryDeleting(false); }
   };
 
-  const confirmRateMasterSave = async () => {
-    const pending = pendingRateMasterSave;
-    if (!pending) return;
-    setPendingRateMasterSave(null);
-
-    try {
-      const synced = await api.syncCostRowRate(
-        pending.row,
-        analysis?.ai_raw?.material
-      );
-
-      setRates((current) => {
-        const index = current.findIndex((rate) => rate.id === synced.rate.id);
-        if (index < 0) return [...current, synced.rate];
-        const next = [...current];
-        next[index] = synced.rate;
-        return next;
-      });
-
-      await recalc(
-        rows.map((row) => row.id === synced.row.id ? synced.row : row)
-      );
-      setMsg("Rate applied and saved to Rate Master for future quotations.");
-    } catch (error) {
-      setMsg(
-        error instanceof Error
-          ? `Rate applied to this quotation, but Rate Master save failed: ${error.message}`
-          : "Rate applied to this quotation, but Rate Master save failed."
-      );
-    }
-  };
-
   const trainingCandidates = (): BatchWorkspace[] => {
     const current = snapshotActiveBatch();
 
@@ -4939,20 +4914,43 @@ export default function Page() {
 
   const showRateGrade = rateTab === "MATERIAL" || rateTab === "STOCK" || (rateTab === "ALL" && filteredRates.some(rate => rate.category === "MATERIAL"));
 
-  const updateRateLocal = (id: string, patch: Partial<RateItem>) => {
-    setRates((current) => current.map((rate) => rate.id === id ? { ...rate, ...patch } : rate));
+  const commercialSettingField = (id: string) => ({"COMM-WASTE":"material_wastage_pct", "COMM-OH":"overhead_pct", "COMM-MARKUP":"markup_pct"} as const)[id as "COMM-WASTE"|"COMM-OH"|"COMM-MARKUP"];
+
+  const updateRateLocal = (id: string, patch: Partial<RateItem>, commit = false) => {
+    const previous = rateDrafts.current[id];
+    const base = previous?.value || rates.find(r => r.id === id);
+    if (!base) return;
+    const next = {...base, ...patch};
+    rateDrafts.current[id] = {value:next, patch:{...previous?.patch,...patch}};
+    setRateDraftView(current => ({...current,[id]:next}));
+    if (commit) void saveRateRow(next);
   };
 
   const saveRateRow = async (rate: RateItem) => {
-    try {
-      const saved = await api.updateRate(rate);
-      const nextRates = rates.map((item) => item.id === saved.id ? saved : item);
-      setRates(nextRates);
-      await reflectRateMasterInSheet(nextRates);
-      setMsg(`${saved.name}${saved.grade ? ` / ${saved.grade}` : ""} saved and applied to linked costing rows.`);
-    } catch (error) {
-      setMsg(error instanceof Error ? error.message : "Rate save failed.");
+    const draft = rateDrafts.current[rate.id];
+    if (!draft || savingRateDrafts.current.has(draft)) return;
+    const value = draft.value;
+    if (!value.name.trim() || !value.unit.trim() || !Number.isFinite(value.price) || value.price < 0 || (value.category === "MATERIAL" && !value.grade.trim())) {
+      setMsg("Rate not saved: enter valid name, unit, grade and non-negative price."); return;
     }
+    savingRateDrafts.current.add(draft);
+    setMsg("Saving rate…");
+    try {
+      const saved = await api.patchRate(rate.id, draft.patch);
+      if (rateDrafts.current[rate.id] === draft) {
+        delete rateDrafts.current[rate.id];
+        setRateDraftView(current=>{const next={...current};delete next[rate.id];return next;});
+      }
+      setRates(current => current.map(item => item.id === saved.id ? saved : item));
+      const settingField = commercialSettingField(saved.id);
+      if (settingField) {
+        setSettings(current => current ? {...current, [settingField]:saved.price} : current);
+        if(liveRowsRef.current.length) await recalc(liveRowsRef.current, {[settingField]:saved.price, material_wastage_override:commercialAmountOverrides.material_wastage, overhead_override:commercialAmountOverrides.overhead, markup_override:commercialAmountOverrides.markup, selling_price_override:null});
+      } else await reflectRateMasterInSheet(undefined,saved);
+      setMsg(`${saved.name} saved to database.`);
+    } catch (error) {
+      setMsg(`Rate NOT saved: ${error instanceof Error ? error.message : "Retry Save"}`);
+    } finally { savingRateDrafts.current.delete(draft); }
   };
 
   const removeRate = async (id: string) => {
@@ -5064,19 +5062,22 @@ export default function Page() {
     setCustomRateValue("");
   };
 
-  const reflectRateMasterInSheet = async (nextRates?: RateItem[]) => {
+  const reflectRateMasterInSheet = async (_nextRates?: RateItem[], savedRate?:RateItem) => {
     try {
-      if (rows.length) {
-        const linked = await api.applySavedRates(rows);
-        await recalc(linked);
+      const currentRows = liveRowsRef.current;
+      if (currentRows.length) {
+        const targetRows=savedRate?currentRows.filter(row=>row.rateId===savedRate.id&&!row.rateSource.startsWith("Manual Override")):currentRows;
+        if(targetRows.length){
+          const linked=await api.applySavedRates(targetRows);
+          const byId=new Map(linked.map(row=>[row.id,row]));
+          if(liveRowsRef.current===currentRows)await recalc(currentRows.map(row=>byId.get(row.id)||row));
+        }
       }
 
       const nextCatalog = await api.getRateCatalog();
       setCatalog(nextCatalog);
 
-      if (nextRates) {
-        setRates(nextRates);
-      }
+
     } catch (error) {
       setMsg(
         error instanceof Error
@@ -5094,9 +5095,8 @@ export default function Page() {
     if (!payload.unit.trim()) return setMsg("Enter a unit.");
     try {
       const saved = await api.addRate(payload);
-      const nextRates = [...rates, saved];
-      setRates(nextRates);
-      await reflectRateMasterInSheet(nextRates);
+      setRates(current=>[...current,saved]);
+      await reflectRateMasterInSheet(undefined,saved);
       setDraftRate(blankRate());
       setCustomGrade("");
       setCustomRateField(null);
@@ -6707,7 +6707,7 @@ export default function Page() {
         {view === "rates" && (
           <section className="panel rate-panel">
             <div className="heading row">
-              <div><p className="eyebrow">ADMIN · COST CONTROL</p><h2>Rate Master</h2><p>Select material + grade or any process/labour item, edit its rate, and set its criticality.</p></div>
+              <div><p className="eyebrow">ADMIN · COST CONTROL</p><h2>Rate Master</h2><p>Edit any rate field directly. Choices save immediately; text and numbers save on Enter or when you leave the field.</p></div>
               <div className="rate-heading-actions">
                 <button className="btn secondary" disabled={busy} onClick={() => void applyWorkbookRates()} title="Replace only workbook-mapped rates with the supplied Excel values">Apply Excel Rates</button>
                 <button className="btn secondary" disabled={busy} onClick={() => void restoreStarterRates()}>
@@ -6968,7 +6968,7 @@ export default function Page() {
 
                 <div className="rate-source-note">
                   <b>Rate Master = costing source.</b>
-                  <span>After Save, linked engineering cost rows automatically receive this unit, rate and amount.</span>
+                  <span>Edits save when you leave a field or select an option. Save retries a failed write. Linked costing rows receive the saved rate.</span>
                 </div>
 
                 <div className="actions">
@@ -6978,7 +6978,7 @@ export default function Page() {
               </div>
             )}
 
-            {rateTab === "SHEETS" ? <SheetRateMaster rates={filteredRates} onSaved={async saved=>{const next=rates.some(r=>r.id===saved.id)?rates.map(r=>r.id===saved.id?saved:r):[...rates,saved];setRates(next);await reflectRateMasterInSheet(next);}} onDeleted={id=>setRates(current=>current.filter(r=>r.id!==id))}/> : (
+            {rateTab === "SHEETS" ? <SheetRateMaster rates={filteredRates} onSaved={async saved=>{setRates(current=>current.some(r=>r.id===saved.id)?current.map(r=>r.id===saved.id?saved:r):[...current,saved]);await reflectRateMasterInSheet(undefined,saved);}} onDeleted={id=>setRates(current=>current.filter(r=>r.id!==id))}/> : (
             <div className="rate-table-wrap">
               <table className="rate-table">
                 <thead>
@@ -6995,7 +6995,8 @@ export default function Page() {
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredRates.map((rate) => {
+                  {filteredRates.map((originalRate) => {
+                    const rate = rateDraftView[originalRate.id] || originalRate;
                     const rowNameOptions =
                       rate.category === "MATERIAL"
                         ? Array.from(new Set([rate.name, ...materialNames].filter(Boolean)))
@@ -7025,8 +7026,8 @@ export default function Page() {
                           <select
                             className="rate-select"
                             value={rate.name}
-                            disabled={rate.category === "COMMERCIAL"}
-                            title={rate.category === "COMMERCIAL" ? "Managed in Settings" : undefined}
+                            disabled={Boolean(commercialSettingField(rate.id)) || originalRate.unit === "sheet"}
+                            title={commercialSettingField(rate.id) ? "Fixed commercial formula" : undefined}
                             onChange={(e) => {
                               const nextName = e.target.value;
                               const patch: Partial<RateItem> = { name: nextName };
@@ -7038,7 +7039,7 @@ export default function Page() {
                                 }
                               }
 
-                              updateRateLocal(rate.id, patch);
+                              updateRateLocal(rate.id, patch, true);
                             }}
                           >
                             {rowNameOptions.map((name) => (
@@ -7052,7 +7053,7 @@ export default function Page() {
                             <select
                               className="rate-select"
                               value={rate.grade}
-                              onChange={(e) => updateRateLocal(rate.id, { grade: e.target.value })}
+                              onChange={(e) => updateRateLocal(rate.id, { grade: e.target.value }, true)}
                             >
                               {rowGradeOptions.map((grade) => (
                                 <option key={grade} value={grade}>{grade}</option>
@@ -7067,9 +7068,9 @@ export default function Page() {
                           <select
                             className="rate-select unit-select"
                             value={rate.unit}
-                            disabled={rate.category === "COMMERCIAL"}
-                            title={rate.category === "COMMERCIAL" ? "Managed in Settings" : undefined}
-                            onChange={(e) => updateRateLocal(rate.id, { unit: e.target.value })}
+                            disabled={Boolean(commercialSettingField(rate.id)) || originalRate.unit === "sheet"}
+                            title={commercialSettingField(rate.id) ? "Fixed commercial formula" : undefined}
+                            onChange={(e) => updateRateLocal(rate.id, { unit: e.target.value }, true)}
                           >
                             {rowUnitOptions.map((unit) => (
                               <option key={unit} value={unit}>{unit}</option>
@@ -7083,10 +7084,9 @@ export default function Page() {
                             type="number"
                             min="0"
                             step="0.01"
-                            value={rate.price}
-                            disabled={rate.category === "COMMERCIAL"}
-                            title={rate.category === "COMMERCIAL" ? "Commercial percentages are edited only in Settings" : undefined}
-                            onChange={(e) => updateRateLocal(rate.id, { price: +e.target.value })}
+                            value={Number.isFinite(rate.price)?rate.price:""}
+                            onChange={(e) => updateRateLocal(rate.id, { price: e.target.value === "" ? NaN : +e.target.value })}
+                            onBlur={() => {if(rateDrafts.current[rate.id]) void saveRateRow(rate);}} onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur();}}
                           />
                         </td>
 
@@ -7098,8 +7098,9 @@ export default function Page() {
                               max="100"
                               value={rate.critical_score}
                               onChange={(e) => updateRateLocal(rate.id, {
-                                critical_score: Math.max(0, Math.min(100, +e.target.value))
+                                critical_score: Math.max(0, Math.min(100, Math.round(+e.target.value)))
                               })}
+                              onBlur={() => {if(rateDrafts.current[rate.id]) void saveRateRow(rate);}} onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur();}}
                             />
                             <span className={`score-badge ${criticalName(rate.critical_score).toLowerCase()}`}>
                               {criticalName(rate.critical_score)}
@@ -7112,29 +7113,19 @@ export default function Page() {
                             <input
                               type="checkbox"
                               checked={rate.active}
-                              onChange={(e) => updateRateLocal(rate.id, { active: e.target.checked })}
+                              onChange={(e) => updateRateLocal(rate.id, { active: e.target.checked }, true)}
                             />
                             <span/>
                           </label>
                         </td>
 
                         <td>
-                          <input value={rate.notes} onChange={(e) => updateRateLocal(rate.id, { notes: e.target.value })}/>
+                          <input value={rate.notes} onChange={(e) => updateRateLocal(rate.id, { notes: e.target.value })} onBlur={() => {if(rateDrafts.current[rate.id]) void saveRateRow(rate);}} onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur();}}/>
                         </td>
 
                         <td>
                           <div className="row-actions">
-                            {rate.category === "COMMERCIAL" ? (
-                              <button
-                                className="mini save"
-                                onClick={() => navigateToView("settings")}
-                                title="Commercial percentages are managed only in Settings"
-                              >
-                                Settings
-                              </button>
-                            ) : (
-                              <button className="mini save" onClick={() => saveRateRow(rate)}>Save</button>
-                            )}
+                            <button className="mini save" disabled={!rateDraftView[rate.id]} onClick={() => saveRateRow(rate)}>Save</button>
                             <button className="mini delete" onClick={() => removeRate(rate.id)}>Delete</button>
                           </div>
                         </td>
@@ -7872,25 +7863,6 @@ export default function Page() {
             <p>Change from {categoryOf(analysis?.ai_raw)} to {pendingCategory}. The original drawing will be analyzed again for this type. Engineering edits and costing rows for this drawing will be replaced on success. Customer, order quantity and quotation scope are retained. Missing dimensions will be calculated only when supported by other data.</p>
             {busy && <p role="status" aria-live="polite">Reanalyzing original source…</p>}</div>
             <div className="training-modal-actions"><button autoFocus type="button" className="btn secondary" disabled={busy} onClick={()=>setPendingCategory("")}>Cancel</button><button type="button" className="btn primary" disabled={busy} onClick={()=>void reanalyzeCategory()}>{busy?"Reanalyzing…":"OK, reanalyze"}</button></div>
-          </div>
-        </div>
-      )}
-
-      {pendingRateMasterSave && (
-        <div className="training-modal-backdrop" role="presentation" onMouseDown={() => { setPendingRateMasterSave(null); setMsg("Rate applied to this quotation only. Rate Master was not changed."); }}>
-          <div className="training-modal" role="dialog" aria-modal="true" aria-labelledby="save-rate-master-title" onMouseDown={(event) => event.stopPropagation()}>
-            <div className="training-modal-icon">₹</div>
-            <div>
-              <p className="eyebrow">RATE MASTER</p>
-              <h3 id="save-rate-master-title">Save this rate for future quotations?</h3>
-              <p>
-                Rate <b>{money(pendingRateMasterSave.rate)}</b> was entered for <b>{pendingRateMasterSave.row.item || "this cost row"}</b>.
-              </p>
-            </div>
-            <div className="training-modal-actions">
-              <button className="btn secondary" onClick={() => { setPendingRateMasterSave(null); setMsg("Rate applied to this quotation only. Rate Master was not changed."); }}>No, this quotation only</button>
-              <button className="btn primary" onClick={() => void confirmRateMasterSave()}>Yes, save to Rate Master</button>
-            </div>
           </div>
         </div>
       )}
@@ -8787,7 +8759,7 @@ function SummaryView({
     field: "material_wastage" | "overhead" | "markup" | "selling_price",
     value: string
   ) => void;
-  onPercentChange: (field: "material_wastage_pct" | "overhead_pct" | "markup_pct", value: string) => void;
+  onPercentChange: (field: "material_wastage_pct" | "overhead_pct" | "markup_pct", value: string, commit?:boolean) => void;
 }) {
   return (
     <div className="summary clean-summary editable-summary">
@@ -8807,7 +8779,7 @@ function SummaryView({
           value={commercialAmountOverrides.material_wastage ?? summary.material_wastage}
           onChange={(e) => void onChange("material_wastage", e.target.value)}
         />
-        <small className="summary-percent-edit">Wastage % <input type="number" min="0" step="0.1" value={summary.material_wastage_pct} onChange={(e) => void onPercentChange("material_wastage_pct", e.target.value)}/></small>
+        <small className="summary-percent-edit">Wastage % <input type="number" min="0" step="0.1" value={summary.material_wastage_pct} onChange={(e) => void onPercentChange("material_wastage_pct", e.target.value)} onBlur={e=>void onPercentChange("material_wastage_pct",e.target.value,true)} onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur();}}/></small>
       </div>
 
       <div>
@@ -8820,7 +8792,7 @@ function SummaryView({
           value={commercialAmountOverrides.overhead ?? summary.overhead}
           onChange={(e) => void onChange("overhead", e.target.value)}
         />
-        <small className="summary-percent-edit">Overhead % <input type="number" min="0" step="0.1" value={summary.overhead_pct} onChange={(e) => void onPercentChange("overhead_pct", e.target.value)}/></small>
+        <small className="summary-percent-edit">Overhead % <input type="number" min="0" step="0.1" value={summary.overhead_pct} onChange={(e) => void onPercentChange("overhead_pct", e.target.value)} onBlur={e=>void onPercentChange("overhead_pct",e.target.value,true)} onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur();}}/></small>
       </div>
 
       <div className="blue">
@@ -8839,7 +8811,7 @@ function SummaryView({
           value={commercialAmountOverrides.markup ?? summary.markup}
           onChange={(e) => void onChange("markup", e.target.value)}
         />
-        <small className="summary-percent-edit">Markup % <input type="number" min="0" step="0.1" value={summary.markup_pct} onChange={(e) => void onPercentChange("markup_pct", e.target.value)}/></small>
+        <small className="summary-percent-edit">Markup % <input type="number" min="0" step="0.1" value={summary.markup_pct} onChange={(e) => void onPercentChange("markup_pct", e.target.value)} onBlur={e=>void onPercentChange("markup_pct",e.target.value,true)} onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur();}}/></small>
       </div>
 
       <div className="green">

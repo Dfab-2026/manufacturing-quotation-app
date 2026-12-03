@@ -106,9 +106,9 @@ class PrivateCache:
                 except (sqlite3.Error, ValueError, OSError): pass
             return deepcopy(item)
 
-    def put(self, key, value, disk=False):
+    def put(self, key, value, disk=False, stamp=None):
         with self.lock:
-            stamp = time.time()
+            stamp = time.time() if stamp is None else stamp
             self.memory[key] = (stamp, deepcopy(value))
             while len(self.memory)>256: self.memory.pop(next(iter(self.memory)))
             if disk and self.path:

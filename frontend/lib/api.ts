@@ -19,16 +19,15 @@ import type {
 } from "./types";
 
 import { HistoryRefresh } from "./historyRefresh";
-import { resolveApiRouting } from "./apiRouting";
+import { resolveApplicationApiRouting } from "./apiRouting";
 
 function routing() {
-  if (process.env.NEXT_PUBLIC_PRIVATE_GATEWAY === "true") {
-    return { primary: "/backend-api", targets: ["/backend-api"] };
-  }
-  return resolveApiRouting(
+  return resolveApplicationApiRouting(
     typeof window !== "undefined" ? window.location.hostname : "",
     process.env.NEXT_PUBLIC_API_BASE_URL || "",
-    process.env.NEXT_PUBLIC_FASTAPI_URL || ""
+    process.env.NEXT_PUBLIC_FASTAPI_URL || "",
+    process.env.NEXT_PUBLIC_PRIVATE_GATEWAY === "true",
+    process.env.NODE_ENV === "production"
   );
 }
 
@@ -313,22 +312,35 @@ export async function restoreDefaultRates() {
 }
 export async function applyWorkbookRates() { return j<RateItem[]>("/api/rates/apply-workbook", { method: "POST" }); }
 export async function getRateCatalog() { return j<RateCatalog>("/api/rate-catalog"); }
+let rateWriteQueue: Promise<unknown> = Promise.resolve();
+function queueRateWrite<T>(write: () => Promise<T>): Promise<T> {
+  const next = rateWriteQueue.then(write, write);
+  rateWriteQueue = next.catch(() => undefined);
+  return next;
+}
 export async function addRate(value: RateItem) {
-  return j<RateItem>("/api/rates", {
+  return queueRateWrite(() => j<RateItem>("/api/rates", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(value)
-  });
+  }));
 }
 export async function updateRate(value: RateItem) {
-  return j<RateItem>(`/api/rates/${encodeURIComponent(value.id)}`, {
+  return queueRateWrite(() => j<RateItem>(`/api/rates/${encodeURIComponent(value.id)}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(value)
-  });
+  }));
+}
+export async function patchRate(id: string, patch: Partial<RateItem>) {
+  return queueRateWrite(() => j<RateItem>(`/api/rates/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch)
+  }));
 }
 export async function deleteRate(id: string) {
-  return j(`/api/rates/${encodeURIComponent(id)}`, { method: "DELETE" });
+  return queueRateWrite(() => j(`/api/rates/${encodeURIComponent(id)}`, { method: "DELETE" }));
 }
 export async function applySavedRates(rows: CostRow[]) {
   return j<CostRow[]>("/api/rates/apply", {
@@ -347,7 +359,7 @@ export async function syncCostRowRate(
     specification?: string;
   }
 ) {
-  return j<{ row: CostRow; rate: RateItem }>("/api/rates/sync-row", {
+  return queueRateWrite(() => j<{ row: CostRow; rate: RateItem }>("/api/rates/sync-row", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -356,7 +368,7 @@ export async function syncCostRowRate(
       material_grade: material?.grade || "",
       material_specification: material?.specification || ""
     })
-  });
+  }));
 }
 
 export async function generateDfm(payload: {

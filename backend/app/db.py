@@ -590,9 +590,9 @@ def save_store(name: str, data: Any, *, _session=None, _removed_ids=None) -> Non
                 if isinstance(item, dict) and item.get("id")
             }
 
-            sheet_keys = ('length_mm','width_mm','thickness_mm','density_kg_m3','sheet_size','sheet_weight_kg','sheet_reference')
+            sheet_keys = ('length_mm','width_mm','thickness_mm','density_kg_m3','sheet_size','sheet_weight_kg','sheet_reference','user_edited')
             metadata = {rid: {key: item[key] for key in sheet_keys if item.get(key) is not None}
-                        for rid, item in incoming.items() if item.get('unit') == 'sheet'}
+                        for rid, item in incoming.items() if item.get('unit') == 'sheet' or item.get('user_edited')}
             state = session.get(SystemStateRecord, 'sheet_rate_metadata_v153')
             if state is None:
                 session.add(SystemStateRecord(key='sheet_rate_metadata_v153', payload=metadata))
@@ -1563,6 +1563,39 @@ def drawing_candidates_for_export():
         return [(row.payload, bytes(row.content)) for row in session.scalars(select(DrawingCandidateRecord).order_by(DrawingCandidateRecord.file_hash))]
 
 
+def mutate_rate_db(rate_id, transform, setting_field=None, defaults=None, write_setting=True):
+    """Persist only the selected rate and its commercial setting, atomically."""
+    with SessionLocal.begin() as session:
+        row = session.get(RateRecord, rate_id)
+        state = session.get(SystemStateRecord, 'sheet_rate_metadata_v153')
+        metadata = dict(state.payload or {}) if state else {}
+        previous = {**_rate_to_dict(row), **metadata.get(rate_id, {})} if row else None
+        item = transform(previous)
+        if setting_field:
+            settings = session.get(SettingsRecord, 1)
+            payload = {**(defaults or {}), **(settings.payload if settings else {})}
+            if not write_setting:
+                item['price'] = payload[setting_field]
+        if row is None:
+            row = RateRecord(id=rate_id)
+            session.add(row)
+        for key in ('category','name','grade','unit','price','critical_score','active','notes','updated_at'):
+            setattr(row, key, item[key])
+        extra = {key: item[key] for key in ('length_mm','width_mm','thickness_mm','density_kg_m3','sheet_size','sheet_weight_kg','sheet_reference','user_edited') if item.get(key) is not None}
+        metadata[rate_id] = extra
+        if state is None:
+            session.add(SystemStateRecord(key='sheet_rate_metadata_v153', payload=metadata))
+        else:
+            state.payload = metadata
+        if setting_field and write_setting:
+            payload[setting_field] = item['price']
+            if settings is None:
+                session.add(SettingsRecord(id=1, payload=payload))
+            else:
+                settings.payload = payload
+        return item
+
+
 # Production persistence uses Firebase; retain local SQLite for offline development
 # and the existing regression suite. Never fall back to SQLite on Firebase failure.
 if PERSISTENCE_BACKEND == "firebase":
@@ -1572,6 +1605,7 @@ if PERSISTENCE_BACKEND == "firebase":
     DATABASE_ENGINE_FALLBACK = False
     def load_store(name, default): return repository().load(name, default)
     def save_store(name, data): return repository().save(name, data)
+    def mutate_rate_db(rate_id, transform, setting_field=None, defaults=None, write_setting=True): return repository().mutate_rate(rate_id, transform, setting_field, defaults, write_setting)
     def append_extraction_record(item): return repository().append("extractions", item)
     def append_review_record(item):
         repository().append("reviews", item)

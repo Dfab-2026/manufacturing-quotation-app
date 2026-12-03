@@ -25,6 +25,7 @@ export type CostRow = {
   manualQuantity?: boolean;
   stockUnitWeightKg?: number | null;
   stockCapacity?: number | null;
+  manualStockSelection?: boolean | null;
   stockOrderQty?: number | null;
 };
 
