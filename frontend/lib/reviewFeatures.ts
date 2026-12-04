@@ -102,3 +102,30 @@ export function reviewFeatureRows(rows:CostRow[],data:AIExtraction,drawing:Drawi
  }
  return result.filter(r=>r.manualQuantity||!(/^(review-feature-|bom-purchase-auto-)/.test(r.id))||retained.has(r.id));
 }
+
+// Full manufacturing and customer-supplied stock/component jobs require an
+// explicit process route. Never treat an absent route as a free operation.
+const requiredProcessScopes = new Set(['Complete manufacturing','Customer-supplied raw material','Customer-supplied components']);
+const categoryRoute:Record<string,[string,string]> = {
+ 'Sheet Metal':['PROC-LASER','Sheet cutting'], 'Plate Fabrication':['PROC-LASER','Plate cutting'],
+ 'CNC Machining':['PROC-MILL','CNC Milling'], 'Turning':['PROC-TURN','CNC Turning'],
+};
+export function ensureProcessCost(rows:CostRow[],category:string,scope:string,rates:RateItem[]):CostRow[] {
+ if(!requiredProcessScopes.has(scope)||category==='Standard Components')return rows;
+ const id='required-process-route';
+ const existing=rows.find(r=>r.id===id);
+ if(rows.some(r=>r.category==='PROCESS'&&r.id!==id))return existing&&!existing.manualQuantity&&!String(existing.rateSource||'').startsWith('Manual Override')?rows.filter(r=>r.id!==id):rows;
+ if(existing&&(existing.manualQuantity||String(existing.rateSource||'').startsWith('Manual Override')))return rows;
+ const route=categoryRoute[category];
+ const rate=route?rates.find(r=>r.category==='PROCESS'&&r.id===route[0]&&r.active&&r.price>0):undefined;
+ const row:CostRow={id,category:'PROCESS',item:rate?.name||route?.[1]||'Manufacturing process — review required',drawingQty:route?'Estimated process route from category · confirm method and quantity/time':'Process route not detected · select operation and enter quantity/time',costingQty:0,unit:rate?.unit||'job',rate:rate?.price||0,cost:0,confidence:'Estimated',rateId:rate?.id||null,rateSource:rate?'Rate Master · verify estimated process route':'Rate / process review required',criticalScore:100};
+ if(existing&&JSON.stringify(existing)===JSON.stringify(row))return rows;
+ return existing?rows.map(r=>r.id===id?row:r):[...rows,row];
+}
+export function processReleaseIssue(rows:CostRow[],category:string,scope:string):string {
+ if(!requiredProcessScopes.has(scope)||category==='Standard Components')return '';
+ const process=rows.filter(r=>r.category.toUpperCase()==='PROCESS');
+ if(!process.length)return 'Manufacturing process cost list required';
+ if(process.some(r=>!r.item.trim()||r.item==='Manufacturing process — review required'||!r.unit.trim()||!Number.isFinite(r.costingQty)||r.costingQty<=0||!Number.isFinite(r.rate)||r.rate<=0||!Number.isFinite(r.cost)||r.cost<=0||Math.abs(r.cost-r.costingQty*r.rate)>Math.max(.01,r.cost*.000001)))return 'Complete manufacturing process, quantity/time and rate';
+ return '';
+}

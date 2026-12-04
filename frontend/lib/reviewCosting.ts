@@ -452,7 +452,7 @@ export function applyStockPricing(rows:CostRow[],input:AIExtraction,drawing:Draw
 // Guarantee an editable material obligation for complete manufacturing, even
 // when extraction misses the material line entirely. Keep explicit/BOM rows.
 export function ensureMaterialCost(rows:CostRow[],data:AIExtraction,drawing:DrawingDetails,category:string,scope:string,rates:RateItem[]):CostRow[]{
- if(scope!=='Complete manufacturing'||category==='Standard Components'||category==='Review Required')return rows;
+ if(scope!=='Complete manufacturing'||category==='Standard Components')return rows;
  const material=rows.filter(r=>r.category.toUpperCase()==='MATERIAL');
  if(!material.length)return ensureMaterialCost(reviewedMaterialRows(rows,data,drawing,category,scope,rates,stockDensity(drawing.material)),data,drawing,category,scope,rates);
  if(material.length!==1)return rows;
