@@ -5,7 +5,7 @@ CORE = {
     'Sheet Metal': ('thickness_mm','length_mm','width_mm','weight_kg'),
     'Plate Fabrication': ('thickness_mm','length_mm','width_mm','weight_kg'),
     'Piping': ('length_mm','developed_length_mm','outside_diameter_mm','inside_diameter_mm','thickness_mm','weight_kg'),
-    'Turning': ('stock_od_mm','stock_length_mm','weight_kg'),
+    'Turning': ('length_mm','finished_diameter_mm','stock_od_mm','stock_length_mm','weight_kg'),
     'CNC Machining': ('stock_length_mm','stock_width_mm','stock_height_mm','weight_kg'),
     'Structural Fabrication': ('member_length_mm','mass_per_m_kg'),
     'Pressure Vessel & Tank': ('shell_diameter_mm','shell_length_mm','thickness_mm'),

@@ -5,6 +5,8 @@ from app.rfq_material import positive
 
 # Explicit role vocabulary shared by native annotations and provider validation.
 ROLES = {
+    'length_mm': r'(?:overall(?: axial)?|finished overall|total axial|axial overall) length',
+    'finished_diameter_mm': r'(?:finished(?: rod| shaft)?|rod|shaft) diameter',
     'section_profile': r'(?:section|profile) (?:size|designation)',
     'shell_blank_area_mm2': r'(?:developed shell|shell blank) area',
     'other_components_weight_kg': r'(?:other components|heads and nozzles) (?:raw |purchasing )(?:weight|mass)',
@@ -20,7 +22,7 @@ ROLES = {
     'member_length_mm': r'total (?:member|section)(?: cut)? length',
     'mass_per_m_kg': r'(?:section|profile|member) (?:mass|weight)(?: per (?:m|metre|meter))?',
     'cross_section_mm2': r'(?:profile cross[ -]section|cross[ -]section|profile) area',
-    'developed_length_mm': r'(?:developed (?:tube |pipe |centerline |centreline )?length|(?:tube|pipe|profile) cut length|(?:tube|pipe) centerline length)',
+    'developed_length_mm': r'(?:developed (?:tube |pipe |centerline |centreline )?length|(?:tube|pipe|profile) cut length|(?:tube|pipe) cent(?:er|re)line length|(?:straight tube|straight pipe) length)',
     'shell_diameter_mm': r'shell (?:mean |outside |outer )?diameter',
     'shell_length_mm': r'(?:straight )?shell length',
     'raw_weight_kg': r'(?:raw(?: material| stock)?|purchasing|blank|billet|feedstock) (?:weight|mass)',
@@ -36,9 +38,9 @@ LINEAR={'mm':1,'cm':10,'m':1000,'in':25.4,'inch':25.4,'inches':25.4,'"':25.4}
 CATEGORY_FIELDS = {
  'Sheet Metal':('flat_length_mm','flat_width_mm','blank_area_mm2'),
  'Plate Fabrication':('blank_area_mm2',),
- 'Turning':('stock_od_mm','stock_id_mm','stock_length_mm'),
+ 'Turning':('length_mm','finished_diameter_mm','stock_od_mm','stock_id_mm','stock_length_mm'),
  'CNC Machining':('stock_length_mm','stock_width_mm','stock_height_mm'),
- 'Piping':('developed_length_mm',),
+ 'Piping':('length_mm','developed_length_mm'),
  'Structural Fabrication':('member_length_mm','mass_per_m_kg'),
  'Extrusion':('cross_section_mm2','developed_length_mm'),
  'Pressure Vessel & Tank':('shell_diameter_mm','shell_length_mm','shell_blank_area_mm2','other_components_weight_kg'),
@@ -98,6 +100,8 @@ def recover_stock_roles(data, content, filename):
         if old is not None and (positive(old) or (key=='stock_id_mm' and old==0)) and abs(float(old)-value)>max(.001,abs(value)*.005):
             conflicts.append(key);continue
         resolved[key]={'value':value,'status':'Extracted','basis':'Explicit role annotation: '+hits[0][1][:160]}
+        if key in ('length_mm','finished_diameter_mm'):
+            data[key]=value
     if cat=='Structural Fabrication':
         profiles={m.group(1).strip() for line in text.splitlines() if (m:=re.fullmatch(r'\s*(?:section|profile) (?:size|designation)\s*[:=]\s*([A-Za-z0-9][A-Za-z0-9 ×x./-]{0,100})',line,re.I))}
         if len(profiles)==1:

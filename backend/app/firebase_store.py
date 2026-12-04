@@ -57,6 +57,7 @@ class Repository:
         self.cache_lock = RLock()
         self.ttl = integer('FIREBASE_CACHE_TTL_SECONDS',120,10,900)
         self.master_fallbacks = {}
+        self._upload_sessions = {}
         self.root = db.collection('quotation_app').document(os.getenv('FIREBASE_WORKSPACE_ID','default'))
         self.prefix = 'quotation_app/' + _key(os.getenv('FIREBASE_WORKSPACE_ID','default'))
         backend_dir = Path(__file__).resolve().parent.parent
@@ -282,6 +283,24 @@ class Repository:
         for key in ('stats', 'counts'): self.cache.remove(key)
         return result
 
+    def delete_quotation_ids(self, ids):
+        # Firestore batch delete is atomic and idempotent, even when an old
+        # quotation references a missing local blob. No document reads needed.
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            return []
+        if len(ids) > 100:
+            raise ValueError('Too many quotation IDs')
+        def commit():
+            batch = self.db.batch()
+            for ident in ids:
+                batch.delete(self.ref('quotations', ident))
+            batch.commit(timeout=25, retry=None)
+        self.guard.run(commit)
+        for key in ('stats', 'counts'):
+            self.cache.remove(key)
+        return ids
+
     def append(self,name,item):
         ident=str(item.get('id') or '')
         if not ident: raise ValueError('Record ID required')
@@ -321,9 +340,15 @@ class Repository:
             old=self.unpack(old) if old else {}
             final_name=name or old.get('name','Quotation Dataset')
             if old and old.get('name')==final_name and self._draft_payload(old.get('payload') or {})==self._draft_payload(payload):
+                self._remember_upload_session(ident)
                 return {'status':'saved','id':ident,'updated_at':old.get('updated_at',stamp)}
             self.write('workspace_sessions',ident,{'id':ident,'name':final_name,'created_at':old.get('created_at',stamp),'updated_at':stamp,'payload':payload})
+            self._remember_upload_session(ident)
         return {'status':'saved','id':ident,'updated_at':stamp}
+    def _remember_upload_session(self, ident):
+        self._upload_sessions[ident] = time() + 30
+        if len(self._upload_sessions) > 256:
+            self._upload_sessions.pop(next(iter(self._upload_sessions)))
     def ensure_session(self, ident, stamp):
         from google.api_core.exceptions import AlreadyExists
         ref = self.ref('workspace_sessions', ident)
@@ -336,13 +361,20 @@ class Repository:
         ident=session_id+':'+file_id
         result={'id':file_id,'filename':filename,'role':role,'size_bytes':size_bytes,'file_hash':file_hash}
         with LOCK:
-            if not self.get('workspace_sessions',session_id):
-                self.ensure_session(session_id,stamp)
+            # Reuse recently confirmed sessions across files in the same upload.
+            if self._upload_sessions.get(session_id, 0) <= time():
+                if not self.get('workspace_sessions',session_id):
+                    self.ensure_session(session_id,stamp)
+                self._remember_upload_session(session_id)
             existing=self.get('workspace_files',ident)
             if existing:
                 saved=self.unpack(existing) if ('json' in existing or 'blob' in existing) else existing
                 if all(saved.get(k)==v for k,v in result.items()) and saved.get('mime_type')==mime_type:
-                    return {'status':'uploaded',**result}
+                    # Render local storage can disappear on restart. Re-upload
+                    # supplied bytes rather than acknowledge a missing source.
+                    path = saved.get('content_path', '')
+                    if path and (not path.startswith('local:') or self._local_blob_path(path[6:]).is_file()):
+                        return {'status':'uploaded',**result}
             path=self.put_blob('drawings',content,mime_type)
             self.write('workspace_files',ident,{**result,'mime_type':mime_type,'content_path':path,'created_at':stamp},session_id=session_id)
         return {'status':'uploaded',**result}
@@ -362,6 +394,7 @@ class Repository:
         return {'filename':f['filename'],'mime_type':f['mime_type'],'content':self.get_blob(f['content_path'])}
     def delete_session(self,ident):
         with LOCK:
+            self._upload_sessions.pop(ident, None)
             for item in self.files(ident): self.guard.run(lambda item=item:self.ref('workspace_files',item['id']).delete(timeout=12,retry=None))
             self.guard.run(lambda:self.ref('workspace_sessions',ident).delete(timeout=12,retry=None))
         # Shared content-addressed blobs intentionally retained for audit/backup.

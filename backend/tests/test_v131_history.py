@@ -14,6 +14,10 @@ def client(monkeypatch):
         records[:]=[r for r in records if r['id'] not in ids]+deepcopy(replacements)
         return result
     monkeypatch.setattr(main,'mutate_quotations',mutate)
+    def delete_ids(ids):
+        records[:]=[r for r in records if r['id'] not in ids]
+        return ids
+    monkeypatch.setattr(main,'delete_quotation_ids',delete_ids)
     return TestClient(main.app)
 
 def test_end_updates_same_draft_and_history_actions(client):

@@ -519,6 +519,12 @@ export async function deleteQuote(id: string) {
     { method: "DELETE" }
   );
 }
+export async function deleteQuotes(ids: string[]) {
+  return j<{ status: string; ids: string[] }>("/api/quotations/delete-batch", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ids })
+  }, 45000);
+}
 export async function getRevisions(drawingNo: string) {
   return j<RevisionRecord[]>(`/api/revisions/${encodeURIComponent(drawingNo)}`);
 }
@@ -715,6 +721,19 @@ const workspaceFileIdentity=new WeakMap<File,string>();
 const workspaceUploads = new Map<string, Promise<WorkspaceUploadResult>>();
 const workspaceUploadSuccess = new Map<string, WorkspaceUploadResult>();
 const workspaceHashPromises = new WeakMap<File,Promise<string>>();
+// Bound concurrent background uploads so large selections cannot monopolize
+// the connection used by interactive analysis and history operations.
+let activeWorkspaceUploads = 0;
+const waitingWorkspaceUploads: (() => void)[] = [];
+async function withWorkspaceUploadSlot<T>(job: () => Promise<T>): Promise<T> {
+  if (activeWorkspaceUploads >= 2) await new Promise<void>(resolve => waitingWorkspaceUploads.push(resolve));
+  else activeWorkspaceUploads++;
+  try { return await job(); }
+  finally {
+    const next = waitingWorkspaceUploads.shift();
+    if (next) next(); else activeWorkspaceUploads--;
+  }
+}
 let workspaceUploadPauseUntil=0;
 let workspaceUploadPauseError:ApiRequestError|undefined;
 
@@ -739,7 +758,10 @@ export async function uploadWorkspaceFile(sessionId:string,file:File,role:"drawi
   if(Date.now()<workspaceUploadPauseUntil && workspaceUploadPauseError) throw new ApiRequestError(workspaceUploadPauseError.message,workspaceUploadPauseError.status,workspaceUploadPauseUntil-Date.now());
   const form = new FormData();
   form.append("role", role); form.append("file", file);
-  const operation = j<WorkspaceUploadResult>(`/api/workspaces/${encodeURIComponent(sessionId)}/files`,{method:"POST",body:form},120000)
+  const operation = withWorkspaceUploadSlot(() => {
+    if(Date.now()<workspaceUploadPauseUntil && workspaceUploadPauseError) throw new ApiRequestError(workspaceUploadPauseError.message,workspaceUploadPauseError.status,workspaceUploadPauseUntil-Date.now());
+    return j<WorkspaceUploadResult>(`/api/workspaces/${encodeURIComponent(sessionId)}/files`,{method:"POST",body:form},120000);
+  })
     .then(result=>{workspaceUploadSuccess.set(key,result);if(workspaceUploadSuccess.size>256) workspaceUploadSuccess.delete(workspaceUploadSuccess.keys().next().value!);return result;})
     .catch(error=>{if(error instanceof ApiRequestError && (error.status===429||error.status===503)){workspaceUploadPauseUntil=Date.now()+Math.max(60000,error.retryAfterMs);workspaceUploadPauseError=error;}throw error;})
     .finally(()=>workspaceUploads.delete(key));

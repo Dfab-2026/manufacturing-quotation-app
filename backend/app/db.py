@@ -1697,3 +1697,19 @@ def mutate_quotations(ids, operation):
         records, result = operation(current)
         save_store("quotations", records, _session=session, _removed_ids=ids)
     return result
+
+
+def delete_quotation_ids(ids):
+    """Idempotent targeted deletion; never deserialize historical drawing payloads."""
+    ids = list(dict.fromkeys(ids))
+    if PERSISTENCE_BACKEND == "firebase":
+        from app.firebase_store import repository
+        return repository().delete_quotation_ids(ids)
+    with SessionLocal.begin() as session:
+        session.execute(text("BEGIN IMMEDIATE"))
+        session.execute(delete(QuotationItemRecord).where(QuotationItemRecord.quotation_id.in_(ids)))
+        session.execute(delete(CostRowRecord).where(CostRowRecord.owner_type == "quotation", CostRowRecord.owner_id.in_(ids)))
+        for ident in ids:
+            session.execute(delete(CostRowRecord).where(CostRowRecord.owner_type == "quotation_item", CostRowRecord.owner_id.startswith(ident + ":", autoescape=True)))
+        session.execute(delete(QuotationRecord).where(QuotationRecord.id.in_(ids)))
+    return ids

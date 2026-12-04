@@ -33,6 +33,7 @@ from app.db import (
     latest_extraction_by_hash,
     load_store,
     mutate_quotations,
+    delete_quotation_ids,
     mutate_rate_db,
     save_store,
     training_samples_for_export,
@@ -427,7 +428,7 @@ else:
         _HOT_CACHE.setdefault("quotations", [])
         _HOT_CACHE.setdefault("actuals", [])
 
-EXTRACTION_PIPELINE_VERSION = "v150-single-solid-material"
+EXTRACTION_PIPELINE_VERSION = "v162-axial-role-recovery"
 MAX_UPLOAD_BYTES = max(1, int(os.getenv("MAX_UPLOAD_MB", "100"))) * 1024 * 1024
 
 
@@ -682,6 +683,10 @@ class ApprovalReq(BaseModel):
     action: Literal["approve", "reject", "revision"]
     role: str = "Estimator"
     note: str = ""
+
+
+class QuoteDeleteBatchReq(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=100)
 
 
 class QuoteRenameReq(BaseModel):
@@ -4518,6 +4523,9 @@ def ai_result_to_rows(ai_data: dict, drawing: Drawing) -> list[Row]:
             )
         )
 
+    if not any(r.category == "MATERIAL" for r in rows):
+        rows.append(row_from_rate("ai-material-required", "MATERIAL", "Material — review required", "Material grade and weight required", 0, "Estimated", None, "kg", fallback_critical=100, fallback_source="Material grade / rate review required"))
+
     # Use explicit normalized cutting-length callouts only, not a folded envelope.
     if not positive(ai_data.get("laser_cutting_length_mm")):
         lengths = [positive(d.get("value_mm")) for d in ai_data.get("dimensions", []) if isinstance(d, dict) and _norm(str(d.get("label") or "")) in {"LASERCUTTINGLENGTH", "CUTTINGLENGTH", "CUTLENGTH"}]
@@ -4583,23 +4591,22 @@ def ai_result_to_rows(ai_data: dict, drawing: Drawing) -> list[Row]:
         if rec_rate_id in seen:
             continue
         saved_rate = rate_by_id(rec_rate_id)
-        if not saved_rate:
-            continue
         seen.add(rec_rate_id)
-        unit = str(saved_rate.get("unit") or "job")
-        qty = _estimated_qty_for_process(rec_rate_id, unit, ai_data, drawing)
+        unit = str((saved_rate or {}).get("unit") or "job")
+        qty = _estimated_qty_for_process(rec_rate_id, unit, ai_data, drawing) if saved_rate else 0
         drawing_note = rec_reason + _estimated_time_note(qty, unit)
         rows.append(
             row_from_rate(
                 f"recommended-process-{rec_index}",
                 "PROCESS",
-                str(saved_rate.get("name") or rec_rate_id),
+                str((saved_rate or {}).get("name") or rec_rate_id),
                 drawing_note,
                 qty,
                 ai_confidence_label(rec_conf),
                 rec_rate_id,
                 unit,
-                fallback_critical=int(saved_rate.get("critical_score", 80)),
+                fallback_critical=int((saved_rate or {}).get("critical_score", 100)),
+                fallback_source="Process rate required",
             )
         )
 
@@ -4772,6 +4779,8 @@ def ai_result_to_rows(ai_data: dict, drawing: Drawing) -> list[Row]:
             )
         )
 
+    if not any(r.category == "PROCESS" for r in rows):
+        rows.append(row_from_rate("required-process-route", "PROCESS", "Manufacturing process — review required", "Process route not detected; select operation and enter quantity/time", 0, "Estimated", None, "job", fallback_critical=100, fallback_source="Rate / process review required"))
     _add_labour_rows(rows)
     rows.extend(_purchase_cost_rows(ai_data, drawing))
 
@@ -7852,7 +7861,10 @@ def list_actual_costs():
 def require_material_release(drawing: Drawing, rows: list[Row]):
     # Older document/history clients did not carry scope. Preserve their legacy
     # exports; the current quotation workflow always supplies explicit scope.
-    if drawing.quotation_scope != 'Complete manufacturing' or drawing.manufacturing_category == 'Standard Components':
+    if drawing.manufacturing_category == 'Standard Components':
+        return
+    if drawing.quotation_scope != 'Complete manufacturing':
+        require_process_release(drawing, rows)
         return
     from app.weight_history import number
     material = [r for r in rows if r.category.upper() == 'MATERIAL']
@@ -7864,6 +7876,19 @@ def require_material_release(drawing: Drawing, rows: list[Row]):
         raise HTTPException(422, 'Positive weight per piece and order quantity required before quotation release.')
     if not material or any(not number(r.costingQty) or not number(r.rate) or not number(r.cost) or not r.unit.strip() or abs(r.cost-r.costingQty*r.rate)>max(.01,r.cost*.000001) for r in material):
         raise HTTPException(422, 'Complete raw material quantity and rate before quotation release.')
+    require_process_release(drawing, rows)
+
+
+def require_process_release(drawing: Drawing, rows: list[Row]):
+    if drawing.quotation_scope not in ('Complete manufacturing', 'Customer-supplied raw material', 'Customer-supplied components') or drawing.manufacturing_category == 'Standard Components':
+        return
+    from app.weight_history import number
+    processes = [r for r in rows if r.category.upper() == 'PROCESS']
+    if not processes:
+        raise HTTPException(422, 'Manufacturing process cost list required before quotation release.')
+    if any(not r.item.strip() or r.item == 'Manufacturing process — review required' or not r.unit.strip() or not number(r.costingQty) or not number(r.rate) or not number(r.cost) or abs(r.cost-r.costingQty*r.rate)>max(.01,r.cost*.000001) for r in processes):
+        raise HTTPException(422, 'Complete manufacturing process, quantity/time and rate before quotation release.')
+
 
 
 @app.post("/api/premium/approvals")
@@ -8063,13 +8088,28 @@ def rename_quotation(quote_id: str, value: QuoteRenameReq):
     return commit_history([quote_id], update)
 
 
+def delete_history_ids(ids: list[str]):
+    ids = list(dict.fromkeys(ids))
+    if any(not ident or len(ident) > 180 or ident != ident.strip() or ident.startswith("LOCAL-") for ident in ids):
+        raise HTTPException(422, "Invalid cloud quotation ID.")
+    try:
+        deleted = delete_quotation_ids(ids)
+    except QuotaPaused:
+        raise
+    except Exception as exc:
+        raise HTTPException(503, "Quotation deletion could not be confirmed. Retry History deletion.") from exc
+    return {"status": "deleted", "ids": deleted}
+
+
+@app.post("/api/quotations/delete-batch")
+def delete_quotation_batch(value: QuoteDeleteBatchReq):
+    return delete_history_ids(value.ids)
+
+
 @app.delete("/api/quotations/{quote_id}")
 def delete_quotation(quote_id: str):
-    def update(current):
-        if not current:
-            raise HTTPException(404, "Quotation not found.")
-        return [], {"status": "deleted", "id": quote_id}
-    return commit_history([quote_id], update)
+    delete_history_ids([quote_id])
+    return {"status": "deleted", "id": quote_id}
 
 
 @app.post("/api/export/excel")

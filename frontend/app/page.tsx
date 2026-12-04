@@ -9,7 +9,7 @@ import ManufacturingReview, {ExtractionStatus} from "@/components/ManufacturingR
 import ManufacturingLearning, {ReviewLearningApproval} from "@/components/ManufacturingLearning";
 import { cleanExtractedFeatures, costInputMissing, costInputLabel } from "@/lib/costRelevance";
 import { showCostFeature, showCostThickness } from "@/lib/costSheetVisibility";
-import { reviewFeatureRows, purchasedReviewItems, fillMissingStandardRates } from "@/lib/reviewFeatures";
+import { reviewFeatureRows, purchasedReviewItems, fillMissingStandardRates, ensureProcessCost, processReleaseIssue } from "@/lib/reviewFeatures";
 import {synchronizeReviewDimensions, mergeCostSheetEngineeringEdit,preserveCostSheetMaterialRow} from "@/lib/costSheetReview";
 import { ensureMaterialCost, materialReleaseIssue, applyStockPricing, normalizeSingleSolidParts, repairMissingMaterialQuantity, fillMissingMaterialRates, resolvedDrawingMaterial, reviewedMaterialRows, stockDensity, matchingRate, reviewText, reviewPositive, stockFields, stockValue, reviewNeedsThickness, simpleReviewThickness, reviewFieldStatus, reviewWeights, reviewMaterialBasis, refreshCategoryPredictions, reviewFieldValue, simpleStockFields } from "@/lib/reviewCosting";
 import { categories, scopes, scopedRows, categoryOf } from "@/lib/manufacturing";
@@ -1791,10 +1791,10 @@ export default function Page() {
     try {
       const latest = await api.getQuotes();
       setHistoryStatus("live");
-      const deletedIds = readDeletedQuoteIds();
       setQuotes((current) => {
+        const deletedIds = readDeletedQuoteIds();
         const merged = new Map<string, QuoteRecord>();
-        current.forEach((item) => { if (!deletedIds.has(item.id)) merged.set(item.id, item); });
+        current.forEach((item) => { if (item.id.startsWith("LOCAL-") && !deletedIds.has(item.id)) merged.set(item.id, item); });
         latest.forEach((item) => { if (!deletedIds.has(item.id)) merged.set(item.id, item); });
         const next = Array.from(merged.values()).sort((a, b) => {
           const aTime = new Date(a.updated_at || a.created_at || 0).getTime();
@@ -1847,7 +1847,7 @@ export default function Page() {
   }, [readDeletedQuoteIds]);
 
   useEffect(() => {
-    void localHistoryRecords().then(records=>setQuotes(current=>{const deleted=readDeletedQuoteIds();const map=new Map(current.map(q=>[q.id,q]));records.forEach(q=>{if(!deleted.has(q.id))map.set(q.id,q);});return Array.from(map.values());})).catch(()=>undefined);
+    void localHistoryRecords().then(records=>setQuotes(current=>{const deleted=readDeletedQuoteIds();const map=new Map(current.map(q=>[q.id,q]));records.forEach(q=>{if(q.id.startsWith("LOCAL-")&&!deleted.has(q.id))map.set(q.id,q);});return Array.from(map.values());})).catch(()=>undefined);
     void refresh();
   }, [refresh,readDeletedQuoteIds]);
 
@@ -2607,9 +2607,21 @@ export default function Page() {
           serverDrafts = saved.records;
         }
 
+        const deletedLocal = readDeletedQuoteIds();
+        const discardedServerIds = serverDrafts.filter((_, index) => serverDrafts.length === localIds.length
+          ? deletedLocal.has(localIds[index]) : localIds.every(id => deletedLocal.has(id))).map(q => q.id);
+        if (discardedServerIds.length) {
+          try {
+            for (let i=0;i<discardedServerIds.length;i+=100) await api.deleteQuotes(discardedServerIds.slice(i,i+100));
+            serverDrafts = serverDrafts.filter(q => !discardedServerIds.includes(q.id));
+          } catch (error) {
+            setMsg("A draft finished syncing during deletion. Its cloud deletion failed; retry in History.");
+          }
+        }
         const serverIds = serverDrafts.map((quote) => quote.id).filter(Boolean);
         await Promise.allSettled(serverIds.map((quoteId) => saveHistoryDraftSnapshot(quoteId, draftSnapshot)));
-        saveWorkspaceToDatabase({ ...draftSnapshot, remoteQuoteIds: serverIds }, serverIds);
+        await Promise.allSettled(localIds.map(id => writeLocalHistoryRecord(id, undefined, true)));
+        if (serverIds.length) saveWorkspaceToDatabase({ ...draftSnapshot, remoteQuoteIds: serverIds }, serverIds);
 
         setQuotes((current) => {
           const serverIdSet = new Set(serverIds);
@@ -2639,7 +2651,7 @@ export default function Page() {
     try {
       const latest = await api.getQuotes().catch(() => null);
       const mergedQuotes = new Map<string, QuoteRecord>();
-      quotes.forEach((quote) => mergedQuotes.set(quote.id, quote));
+      quotes.forEach((quote) => { if (latest === null || quote.id.startsWith("LOCAL-")) mergedQuotes.set(quote.id, quote); });
       (latest || []).forEach((quote) => mergedQuotes.set(quote.id, quote));
       const availableQuotes = Array.from(mergedQuotes.values());
       const deleted = readDeletedQuoteIds();
@@ -2877,7 +2889,8 @@ export default function Page() {
   const quotationMaterialIssue = (items=currentBatchPayload()) => {
     for(const item of items){
       const issue=materialReleaseIssue(item.drawing,item.rows,item.drawing.manufacturing_category||'Review Required',item.drawing.quotation_scope||scopes[0]);
-      if(issue)return `${item.drawing.drawing_no||item.drawing.description||'Drawing'}: ${issue}`;
+      const processIssue=processReleaseIssue(item.rows,item.drawing.manufacturing_category||'Review Required',item.drawing.quotation_scope||scopes[0]);
+      if(issue||processIssue)return `${item.drawing.drawing_no||item.drawing.description||'Drawing'}: ${issue||processIssue}`;
     }
     return '';
   };
@@ -3108,7 +3121,7 @@ export default function Page() {
       if(category==="Standard Components"&&scope===scopes[0])nextRows=nextRows.filter(row=>row.id.startsWith("bom-purchase-"));
       nextRows=reviewFeatureRows(nextRows,{...raw,manufacturing_category:category},result.drawing,scope,rates);
     }
-    nextRows=ensureMaterialCost(nextRows,raw,result.drawing,category,scope,rates);
+    nextRows=ensureProcessCost(ensureMaterialCost(nextRows,raw,result.drawing,category,scope,rates),category,scope,rates);
     nextRows=fillMissingStandardRates(fillMissingMaterialRates(nextRows,rates,result.drawing.material),rates,result.drawing,category);
     if(!raw.review_saved&&!raw.review_draft_edited)nextRows=applyStockPricing(nextRows,raw,result.drawing,category,scope,rates);
     const calculated=calculateSummaryLocal(nextRows,{material_wastage_pct:result.summary?.material_wastage_pct??settings?.material_wastage_pct??emptySummary.material_wastage_pct,overhead_pct:result.summary?.overhead_pct??settings?.overhead_pct??emptySummary.overhead_pct,markup_pct:result.summary?.markup_pct??settings?.markup_pct??emptySummary.markup_pct,selling_price_override:null});
@@ -3979,7 +3992,7 @@ export default function Page() {
       // Rebuild only this drawing's costs. Source-grounded operations remain;
       // geometry-dependent material and quantity are recalculated for the selection.
       const scoped = target === "Standard Components" && scope === scopes[0] ? base.filter(row=>row.id.startsWith("bom-purchase-")) : scopedRows(base,scope);
-      const nextRows = ensureMaterialCost(reviewFeatureRows(reviewedMaterialRows(scoped,raw,nextDrawing,target,scope,rates,stockDensity(nextDrawing.material)),raw,nextDrawing,scope,rates),raw,nextDrawing,target,scope,rates);
+      const nextRows = ensureProcessCost(ensureMaterialCost(reviewFeatureRows(reviewedMaterialRows(scoped,raw,nextDrawing,target,scope,rates,stockDensity(nextDrawing.material)),raw,nextDrawing,scope,rates),raw,nextDrawing,target,scope,rates),target,scope,rates);
       const nextSummary = calculateSummaryLocal(nextRows, {material_wastage_override:commercialAmountOverrides.material_wastage, overhead_override:commercialAmountOverrides.overhead, markup_override:commercialAmountOverrides.markup, selling_price_override:finalPriceOverride});
       const nextAnalysis = {...result, drawing:nextDrawing, rows:nextRows, summary:nextSummary, ai_raw:{...raw,scope_base_rows:base,scope_applied:scope,category_applied:target}, dfm:undefined, bom:undefined};
       const nextWorkspace: BatchWorkspace = {id:activeBatchId || `${result.file_hash}-0`,file:selected,analysis:nextAnalysis,drawing:nextDrawing,rows:nextRows,summary:nextSummary};
@@ -4092,7 +4105,7 @@ export default function Page() {
     if (!drawing || !analysis || busy) return;
     const repaired = fillMissingStandardRates(fillMissingMaterialRates(repairMissingMaterialQuantity(rows,analysis.ai_raw||{},drawing,categoryOf(analysis.ai_raw),analysis.ai_raw?.quotation_scope||scopes[0]), rates, drawing.material),rates,drawing,categoryOf(analysis.ai_raw));
     const ensured=revisionSourceQuoteId?repaired:ensureMaterialCost(repaired,analysis.ai_raw||{},drawing,categoryOf(analysis.ai_raw),analysis.ai_raw?.quotation_scope||scopes[0],rates);
-    const next=revisionSourceQuoteId ? ensured : applyStockPricing(ensured,analysis.ai_raw||{},drawing,categoryOf(analysis.ai_raw),analysis.ai_raw?.quotation_scope||scopes[0],rates);
+    const next=revisionSourceQuoteId ? ensured : ensureProcessCost(applyStockPricing(ensured,analysis.ai_raw||{},drawing,categoryOf(analysis.ai_raw),analysis.ai_raw?.quotation_scope||scopes[0],rates),categoryOf(analysis.ai_raw),analysis.ai_raw?.quotation_scope||scopes[0],rates);
     if (next !== rows) void recalc(next);
   }, [drawing, analysis?.ai_raw, analysis?.file_hash, rates, rows, recalc, busy, revisionSourceQuoteId]);
 
@@ -4103,7 +4116,7 @@ export default function Page() {
       if(item.id===activeBatchId)return item;
       const repaired=fillMissingStandardRates(fillMissingMaterialRates(repairMissingMaterialQuantity(item.rows,item.analysis.ai_raw||{},item.drawing,categoryOf(item.analysis.ai_raw),item.analysis.ai_raw?.quotation_scope||scopes[0]),rates,item.drawing.material),rates,item.drawing,categoryOf(item.analysis.ai_raw));
       const ensured=revisionSourceQuoteId?repaired:ensureMaterialCost(repaired,item.analysis.ai_raw||{},item.drawing,categoryOf(item.analysis.ai_raw),item.analysis.ai_raw?.quotation_scope||scopes[0],rates);
-      const next=revisionSourceQuoteId ? ensured : applyStockPricing(ensured,item.analysis.ai_raw||{},item.drawing,categoryOf(item.analysis.ai_raw),item.analysis.ai_raw?.quotation_scope||scopes[0],rates);
+      const next=revisionSourceQuoteId ? ensured : ensureProcessCost(applyStockPricing(ensured,item.analysis.ai_raw||{},item.drawing,categoryOf(item.analysis.ai_raw),item.analysis.ai_raw?.quotation_scope||scopes[0],rates),categoryOf(item.analysis.ai_raw),item.analysis.ai_raw?.quotation_scope||scopes[0],rates);
       if(next===item.rows)return item;
       changed=true;
       const nextSummary=calculateSummaryLocal(next,{material_wastage_pct:item.summary.material_wastage_pct,overhead_pct:item.summary.overhead_pct,markup_pct:item.summary.markup_pct,material_wastage_override:item.commercialAmountOverrides?.material_wastage,overhead_override:item.commercialAmountOverrides?.overhead,markup_override:item.commercialAmountOverrides?.markup,selling_price_override:null});
@@ -4145,7 +4158,7 @@ export default function Page() {
     let nextRows = reviewFeatureRows(reviewedMaterialRows(selectedRows, raw, nextDrawing, category, scope, rates, stockDensity(nextDrawing.material),!selectedMaterialRate),raw,nextDrawing,scope,rates);
     if (preserveCostEdits) nextRows=preserveCostSheetMaterialRow(rows,nextRows,reviewedEngineeringData||{},raw,drawing,nextDrawing);
     if (selectedMaterialRate) nextRows = nextRows.map(row => row.id === "reviewed-raw-material" ? {...row, rate: selectedMaterialRate.price, rateId: selectedMaterialRate.id, rateSource: "Manual Override · selected kg rate", criticalScore: selectedMaterialRate.critical_score, cost: row.costingQty * selectedMaterialRate.price} : row);
-    nextRows=ensureMaterialCost(nextRows,raw,nextDrawing,category,scope,rates);
+    nextRows=ensureProcessCost(ensureMaterialCost(nextRows,raw,nextDrawing,category,scope,rates),category,scope,rates);
     const synchronizedRaw = {...raw, scope_applied: scope, category_applied: category,
       ...(changedScope || category === "Standard Components" ? {scope_base_rows: baseRows} : {})};
     const costsChanged = nextRows.length!==rows.length || nextRows.some(row=>{const old=rows.find(r=>r.id===row.id);return !old||old.costingQty!==row.costingQty||old.rate!==row.rate||old.category!==row.category;});
@@ -4212,7 +4225,7 @@ export default function Page() {
       ? rows.filter(row => row.id.startsWith("bom-purchase-"))
       : scopeChanged || wasStandard && categoryChanged ? scopedRows(baseRows, scope) : scopedRows(rows, scope);
     let reviewRows = preserveCostSheetMaterialRow(rows,reviewFeatureRows(reviewedMaterialRows(scopedReviewRows, raw, reviewedDrawing, category, scope, rates, stockDensity(reviewedDrawing.material)),raw,reviewedDrawing,scope,rates),reviewedEngineeringData||{},raw,drawing,reviewedDrawing);
-    reviewRows=ensureMaterialCost(reviewRows,raw,reviewedDrawing,category,scope,rates);
+    reviewRows=ensureProcessCost(ensureMaterialCost(reviewRows,raw,reviewedDrawing,category,scope,rates),category,scope,rates);
     setDrawing(reviewedDrawing);
     const reviewRaw = { ...raw, scope_applied: scope, category_applied: category,
       ...(scopeChanged || category === "Standard Components" ? {scope_base_rows: baseRows} : {}) };
@@ -4291,7 +4304,7 @@ export default function Page() {
     const costOverrides = {material_wastage_override: commercialAmountOverrides.material_wastage, overhead_override: commercialAmountOverrides.overhead, markup_override: commercialAmountOverrides.markup, selling_price_override: costAffectingEdit ? null : finalPriceOverride};
 
     if(current.stockUnitWeightKg && ((field==="unit" && edited.unit!==current.unit)||(field==="category" && edited.category!=="MATERIAL"))){setMsg("Stock unit is determined by the selected stock size. Edit material geometry instead.");return;}
-    if(field==="costingQty" && (edited.category==="MATERIAL"||edited.id.startsWith("review-feature-")||edited.id.startsWith("bom-purchase-auto-")||edited.id==="reviewed-raw-material")) edited.manualQuantity=true;
+    if(field==="costingQty" && (edited.category==="MATERIAL"||edited.id.startsWith("review-feature-")||edited.id==="required-process-route"||edited.id.startsWith("bom-purchase-auto-")||edited.id==="reviewed-raw-material")) edited.manualQuantity=true;
     if(field==="rate"&&!edited.rateId)edited.rateSource="Manual Override";
     if(field==="rate"&&edited.stockUnitWeightKg)edited.manualStockSelection=true;
     if (field === "item") {
@@ -4307,6 +4320,7 @@ export default function Page() {
         return;
       }
       if (selectedRate) {
+        if(edited.id==="required-process-route")edited.manualQuantity=true;
         edited.category = selectedRate.category;
         edited.rateId = selectedRate.id;
         edited.unit = selectedRate.unit;
@@ -4763,28 +4777,44 @@ export default function Page() {
     if (!targets.length || historyDeleteLock.current) return;
     historyDeleteLock.current = true;
     setHistoryDeleting(true);
-    setDeleteQuoteTarget([]);
-    let removed = 0;
-    const failed: string[] = [];
+    const removed = new Set<string>();
+    const failed = new Set<string>();
     const cleanupFailed: string[] = [];
+    let reason = "";
     try {
-      // Serialize remote mutations: the existing API replaces a collection snapshot.
-      for (const quote of targets) {
+      const remote = targets.filter(q => !q.id.startsWith("LOCAL-")).map(q => q.id);
+      const local = targets.filter(q => q.id.startsWith("LOCAL-")).map(q => q.id);
+      // One atomic request per bounded chunk, rather than one network request
+      // and read-before-delete transaction for every selected row.
+      for (let offset = 0; offset < remote.length; offset += 100) {
+        const ids = remote.slice(offset, offset + 100);
         try {
-          if (!quote.id.startsWith("LOCAL-")) await api.deleteQuote(quote.id);
-          try { await writeLocalHistoryRecord(quote.id,undefined,true); }
-          catch (error) { if (quote.id.startsWith("LOCAL-")) throw error; cleanupFailed.push(quote.id); }
-          const deletedIds = readDeletedQuoteIds();
-          deletedIds.add(quote.id);
-          try {
-            localStorage.setItem(QUOTE_HISTORY_DELETED_KEY, JSON.stringify(Array.from(deletedIds)));
-            if (localStorage.getItem(LAST_DRAFT_QUOTE_KEY) === quote.id) localStorage.removeItem(LAST_DRAFT_QUOTE_KEY);
-          } catch { cleanupFailed.push(quote.id); }
-          setQuotes(current => { const next = current.filter(item => item.id !== quote.id); persistQuoteCache(next); return next; });
-          removed++;
-        } catch (error) { failed.push(quote.id); console.warn("History deletion failed", quote.id, error); }
+          const response = await api.deleteQuotes(ids);
+          const confirmed = new Set(response.ids || []);
+          for (const id of ids) (confirmed.has(id) ? removed : failed).add(id);
+        } catch (error) {
+          reason = error instanceof Error ? error.message : "Cloud deletion failed";
+          for (const id of remote.slice(offset)) failed.add(id);
+          break; // Do not hammer Firebase when a request fails or quota is exhausted.
+        }
       }
-      setMsg(`${removed} of ${targets.length} quotations deleted.${failed.length ? ` Failed (retained): ${failed.join(", ")}.` : ""}${cleanupFailed.length ? " Some local cache cleanup could not be confirmed." : ""}`);
+      const deletedIds = readDeletedQuoteIds();
+      // Publish confirmed cloud tombstones before awaiting IndexedDB cleanup.
+      for (const id of removed) deletedIds.add(id);
+      try { localStorage.setItem(QUOTE_HISTORY_DELETED_KEY, JSON.stringify([...deletedIds])); } catch {}
+      for (const id of [...removed, ...local]) {
+        try { await writeLocalHistoryRecord(id, undefined, true); removed.add(id); }
+        catch (error) { if (id.startsWith("LOCAL-")) { failed.add(id); reason ||= "Local history cleanup failed"; } else cleanupFailed.push(id); }
+      }
+      for (const id of removed) deletedIds.add(id);
+      activeRemoteQuoteIdsRef.current = activeRemoteQuoteIdsRef.current.filter(id => !removed.has(id));
+      try {
+        localStorage.setItem(QUOTE_HISTORY_DELETED_KEY, JSON.stringify(Array.from(deletedIds)));
+        if (removed.has(localStorage.getItem(LAST_DRAFT_QUOTE_KEY) || "")) localStorage.removeItem(LAST_DRAFT_QUOTE_KEY);
+      } catch { cleanupFailed.push("browser cache"); }
+      setQuotes(current => { const next = current.filter(item => !removed.has(item.id)); persistQuoteCache(next); return next; });
+      setDeleteQuoteTarget([]);
+      setMsg(`${removed.size} of ${targets.length} quotations deleted.${failed.size ? ` Failed (retained): ${failed.size}. ${reason}` : ""}${cleanupFailed.length ? " Some local cache cleanup could not be confirmed." : ""}`);
     } finally { historyDeleteLock.current = false; setHistoryDeleting(false); }
   };
 
@@ -5569,11 +5599,6 @@ export default function Page() {
             type="button"
             className={view === "quotes" ? "active" : ""}
             onClick={() => {
-              try {
-                const cached = JSON.parse(localStorage.getItem(QUOTE_HISTORY_CACHE_KEY) || "[]") as QuoteRecord[];
-                const deletedIds = readDeletedQuoteIds();
-                if (Array.isArray(cached) && cached.length) setQuotes(cached.filter((item) => !deletedIds.has(item.id)));
-              } catch {}
               navigateToView("quotes");
               void refreshQuotes();
             }}
@@ -5974,7 +5999,7 @@ export default function Page() {
                         selectedInputs.length
                           ? `${nextSourceFiles.length} source file${
                               nextSourceFiles.length === 1 ? "" : "s"
-                            } uploaded · ${nextDrawingFiles.length} drawing file${
+                            } selected · ${nextDrawingFiles.length} drawing file${
                               nextDrawingFiles.length === 1 ? "" : "s"
                             } drawing file${
                               nextDrawingFiles.length === 1 ? "" : "s"
@@ -7903,7 +7928,7 @@ export default function Page() {
       )}
 
       {deleteQuoteTarget.length > 0 && (
-        <div className="training-modal-backdrop" role="presentation" onMouseDown={() => setDeleteQuoteTarget([])}>
+        <div className="training-modal-backdrop" role="presentation" onMouseDown={() => { if (!historyDeleting) setDeleteQuoteTarget([]); }}>
           <div className="training-modal" role="dialog" aria-modal="true" aria-labelledby="delete-quotation-title" onMouseDown={(event) => event.stopPropagation()}>
             <div className="training-modal-icon">!</div>
             <div>
@@ -7915,8 +7940,8 @@ export default function Page() {
               </p>
             </div>
             <div className="training-modal-actions">
-              <button className="btn secondary" onClick={() => setDeleteQuoteTarget([])}>Cancel</button>
-              <button className="btn danger" onClick={() => void confirmDeleteSavedQuote()}>Delete</button>
+              <button type="button" className="btn secondary" disabled={historyDeleting} onClick={() => setDeleteQuoteTarget([])}>Cancel</button>
+              <button type="button" className="btn danger" disabled={historyDeleting} onClick={() => void confirmDeleteSavedQuote()}>{historyDeleting ? "Deleting…" : "Delete"}</button>
             </div>
           </div>
         </div>
@@ -8868,6 +8893,10 @@ function Recent({
   const [selected,setSelected]=useState<Set<string>>(new Set());
   const [search,setSearch]=useState("");
   const [status,setStatus]=useState("all");
+  useEffect(() => {
+    const present = new Set(quotes.map(q => q.id));
+    setSelected(current => { const next = new Set([...current].filter(id => present.has(id))); return next.size === current.size ? current : next; });
+  }, [quotes]);
   const filtered=quotes.filter(q=>[q.name,q.id,q.drawing_no,q.customer,q.description,q.revision].some(v=>String(v||"").toLowerCase().includes(search.trim().toLowerCase())) && (status==="all" || String(q.status||"Completed").toLowerCase().includes(status)));
   const selectedVisible = filtered.filter(q => selected.has(q.id));
   const allSelected = filtered.length > 0 && selectedVisible.length === filtered.length;

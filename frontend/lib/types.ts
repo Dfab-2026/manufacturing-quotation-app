@@ -140,6 +140,7 @@ export type AIExtraction = {
   evidence_pages?: Record<string,string>;
   evidence_page_count?: number;
   thickness_basis?: string;
+  finished_diameter_mm?: number | null;
   length_mm?: number | null;
   width_mm?: number | null;
   height_mm?: number | null;

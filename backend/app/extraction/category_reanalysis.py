@@ -6,8 +6,8 @@ from app.extraction.stock_roles import CATEGORY_FIELDS
 FOCUS = {
     'Sheet Metal': 'sheet thickness, overall length and width, developed flat length/width or area, bends, holes and weight',
     'Plate Fabrication': 'plate thickness, blank length and width, blank area, cutouts and weight',
-    'Piping': 'overall assembly length, tube cut/developed length, OD, ID, wall thickness, separate fitting quantities and tube-only versus assembly weight',
-    'Turning': 'explicit raw stock diameter, bore (zero only if solid stock explicitly specified), cut length, turned features and weight',
+    'Piping': 'overall axial or assembly length (including unlabeled printed dimension spanning end faces), tube cut/developed length, OD, ID, wall thickness, separate fitting quantities and tube-only versus assembly weight',
+    'Turning': 'finished overall axial length and finished rod/shaft diameter, explicit raw stock diameter, bore (zero only if solid stock explicitly specified), cut length, turned features and weight',
     'CNC Machining': 'explicit raw block length, width and height, finished dimensions, holes, machined features and weight',
     'Structural Fabrication': 'section designation, total member cut lengths, mass per metre, welds and component list',
     'Extrusion': 'profile cross-section area, developed stock length and weight',
