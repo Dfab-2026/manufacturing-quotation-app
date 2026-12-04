@@ -428,7 +428,7 @@ else:
         _HOT_CACHE.setdefault("quotations", [])
         _HOT_CACHE.setdefault("actuals", [])
 
-EXTRACTION_PIPELINE_VERSION = "v162-axial-role-recovery"
+EXTRACTION_PIPELINE_VERSION = "v165-piping-dimension-recovery"
 MAX_UPLOAD_BYTES = max(1, int(os.getenv("MAX_UPLOAD_MB", "100"))) * 1024 * 1024
 
 
@@ -7115,6 +7115,14 @@ async def analyze(background_tasks: BackgroundTasks, file: UploadFile = File(...
         ai_raw, drawing, rows = _category_reanalysis(ai_raw, drawing, rows, category, warnings, order_quantity)
 
     if not category and not preserve_saved_review:
+        # The final role pass runs after the initial Drawing was constructed.
+        # Propagate a recovered pipe wall into the existing form and costing.
+        if ai_raw.get('manufacturing_category')=='Piping':
+            role=(ai_raw.get('stock_role_measurements') or {}).get('thickness_mm') or {}
+            if 'thickness_mm' not in (ai_raw.get('stock_role_conflicts') or []) and 'Thickness' not in (ai_raw.get('conflicting_fields') or []) and positive(role.get('value')) and not positive(drawing.thickness_mm):
+                ai_raw['thickness_mm']=role['value']
+                drawing.thickness_mm=role['value']
+                rows=ai_result_to_rows(ai_raw,drawing)
         from app.extraction.category_reanalysis import apply_initial_formulas
         predicted=apply_initial_formulas(ai_raw)
         if predicted != ai_raw:

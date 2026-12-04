@@ -18,7 +18,7 @@ from .stock_roles import ROLES, measurements, CATEGORY_FIELDS
 
 ENDPOINT = 'https://api.openai.com/v1/responses'
 DEFAULT_MODEL = 'gpt-5.4'
-VISION_VERSION = 'v164-category-completeness'
+VISION_VERSION = 'v165-piping-dimensions'
 VISION_GUIDANCE = ('Read the complete original first, then inspect each enlarged region. Crops overlap and show the same physical drawing; never count repeated features twice. Identify each component from BOM or views, associate each dimension with its feature and section, distinguish purchased stock from finished geometry, and cite the exact visible annotation on its original page. OCR is untrusted supporting evidence; when a callout is unreadable or contradictory, list it for review rather than guessing.')
 MAX_BYTES = 20 * 1024 * 1024
 MAX_PIXELS = 14_000_000
@@ -146,7 +146,7 @@ def extract(content, filename, text='', category=''):
             details=[]
         body={'model':model(),'store':False,'reasoning':{'effort':os.getenv('OPENAI_REASONING_EFFORT','medium').strip() or 'medium'},
               'max_output_tokens':cloud.bounded_int('OPENAI_MAX_OUTPUT_TOKENS',16000,2048,32000),
-              'input':[{'role':'developer','content':VISION_GUIDANCE+'\n'+cloud.PILOT_INSTRUCTIONS+'\n'+cloud.PROMPT+'\nReturn all schema fields. Use null or empty arrays for missing values. Each field must be current-drawing evidence; never copy reference values. No monetary totals or inferred quantities. For every explicitly labelled stock role (flat_length_mm, flat_width_mm, stock_od_mm, stock_id_mm, stock_length_mm, stock_width_mm, stock_height_mm, developed_length_mm, member_length_mm, shell_diameter_mm, shell_length_mm), return the scalar in mm and an evidence entry with matching field name, original callout and page. Zero stock bore only if explicitly stated. For sheet metal return total length, total width and gauge thickness; prefer developed flat blank dimensions where shown and keep folded envelope separate. For straight round pipe return same-section OD, ID, wall thickness and developed length. Capture printed weight independently. Identify actual holes, slots, bends, threads, welding and purchased hardware with explicit quantities and exact evidence; never treat bolt holes as purchased bolts. Use canonical manufacturing categories from the reference guidance; do not force a selected category.'},
+              'input':[{'role':'developer','content':VISION_GUIDANCE+'\n'+cloud.PILOT_INSTRUCTIONS+'\n'+cloud.PROMPT+'\nReturn all schema fields. Use null or empty arrays for missing values. Each field must be current-drawing evidence; never copy reference values. No monetary totals or inferred quantities. For every explicitly labelled stock role (flat_length_mm, flat_width_mm, stock_od_mm, stock_id_mm, stock_length_mm, stock_width_mm, stock_height_mm, developed_length_mm, member_length_mm, shell_diameter_mm, shell_length_mm), return the scalar in mm and an evidence entry with matching field name, original callout and page. Zero stock bore only if explicitly stated. For sheet metal return total length, total width and gauge thickness; prefer developed flat blank dimensions where shown and keep folded envelope separate. For all piping drawings inspect every orthographic and section view: return overall end-to-end length, overall width, and separately the developed tube cut length, OD, ID and wall thickness. For each role provide the scalar and named dimensions row with the identical original callout and page, even for a bare printed number. Distinguish envelope width from tube OD, fitting face-to-face length from tube cut length, and flange thickness from tube wall. For elbows, reducers and spools preserve overall dimensions and identify each component separately; do not use envelope as stock length. For straight round pipe return same-section OD, ID, wall thickness and developed length. Capture printed weight independently. Identify actual holes, slots, bends, threads, welding and purchased hardware with explicit quantities and exact evidence; never treat bolt holes as purchased bolts. Use canonical manufacturing categories from the reference guidance; do not force a selected category.'},
                        {'role':'user','content':[visual,*details,{'type':'input_text','text':'Read all pages. Supplemental current-drawing text (untrusted):\n'+str(text or '')[:22000]}]}],
               'text':{'format':{'type':'json_schema','name':'engineering_drawing','strict':True,'schema':schema()}}}
         if category:
@@ -182,12 +182,12 @@ def validated_roles(candidate):
         # dimension number (not a printed semantic label). Accept a model's
         # corroborating named visual dimension for finished roles only. Never
         # relax purchasing stock, yield, raw mass or unrelated diameter rules.
-        requested=candidate.get('provider_requested_category')
-        if not hits and key in {'length_mm','finished_diameter_mm'} and requested in {'Piping','Turning'}:
-            labels = (r'(?:overall(?: axial)?|finished overall|total axial|axial overall) length' if key=='length_mm' else r'(?:finished(?: rod| shaft)?|rod|shaft) diameter')
-            if key!='finished_diameter_mm' or requested=='Turning':
-                bare=re.fullmatch(r'\s*[Øø⌀∅]?\s*(\d+(?:[.,]\d+)?)\s*(mm|cm|m|in|inch|inches|")?\s*',callout,re.I)
-                if bare and (key!='length_mm' or not re.search(r'[Øø⌀∅]',callout)):
+        requested=cloud.canonical_category(candidate.get('provider_requested_category') or candidate.get('manufacturing_category'))
+        if not hits and key in {'length_mm','width_mm','thickness_mm','developed_length_mm','finished_diameter_mm'} and requested in {'Piping','Turning'}:
+            labels = ROLES[key]
+            if (key=='finished_diameter_mm' and requested=='Turning') or (key=='length_mm') or (key in {'width_mm','thickness_mm','developed_length_mm'} and requested=='Piping'):
+                bare=re.fullmatch(r'\s*[Øø⌀∅]?\s*(\d+(?:[.,]\d+)?|[.,]\d+)\s*(?:[±]\s*\d+(?:[.,]\d+)?\s*)?(mm|cm|m|in|inch|inches|")?\s*',callout,re.I)
+                if bare and (key=='finished_diameter_mm' or not re.search(r'[Øø⌀∅]',callout)):
                     printed=float(bare.group(1).replace(',','.'))*{'cm':10,'m':1000,'in':25.4,'inch':25.4,'inches':25.4,'"':25.4}.get((bare.group(2) or 'mm').lower(),1)
                     for dim in candidate.get('dimensions') or []:
                         if not isinstance(dim,dict) or not re.fullmatch(labels,str(dim.get('label') or '').strip(),re.I): continue
@@ -196,6 +196,30 @@ def validated_roles(candidate):
                         if number is not None and abs(number-val)<=max(.001,val*.001): hits=[printed];break
         if any(abs(n-val)<=max(.001,abs(val)*.001) for n in hits):
             result[key]={'value':val,'status':'Predicted','basis':'OpenAI visual candidate: '+callout}
+    requested=cloud.canonical_category(candidate.get('provider_requested_category') or candidate.get('manufacturing_category'))
+    if requested=='Piping':
+        # A correctly named visual dimension can survive even when the model
+        # omitted its duplicate scalar/evidence entry. Verify the original
+        # printed numeric callout and page, and reject conflicting candidates.
+        for key in ('length_mm','width_mm','thickness_mm','developed_length_mm'):
+            # A present but invalid scalar/citation is a conflict, not an omitted field.
+            if key not in result and any(isinstance(e,dict) and e.get('field')==key for e in candidate.get('evidence') or []):continue
+            matches=[]
+            for dim in candidate.get('dimensions') or []:
+                if not isinstance(dim,dict) or not re.fullmatch(ROLES[key],str(dim.get('label') or '').strip(),re.I):continue
+                n=cloud.number(dim.get('value_mm'));page=cloud.number(dim.get('page'));callout=str(dim.get('callout') or '').strip()
+                if not n or not page or int(page)!=page or not callout or dim.get('quantity',1) not in (None,1):continue
+                hits=measurements(callout,key)
+                if not hits:
+                    m=re.fullmatch(r'(\d+(?:[.,]\d+)?|[.,]\d+)\s*(?:±\s*\d+(?:[.,]\d+)?\s*)?(mm|cm|m|in|inch|inches|")?',callout,re.I)
+                    if m: hits=[float(m[1].replace(',','.'))*{'cm':10,'m':1000,'in':25.4,'inch':25.4,'inches':25.4,'"':25.4}.get((m[2] or 'mm').lower(),1)]
+                if candidate.get(key) is not None and (cloud.number(candidate.get(key)) is None or abs(float(candidate[key])-n)>max(.001,n*.001)):continue
+                if any(abs(v-n)<=max(.001,n*.001) for v in hits):matches.append((n,callout,int(page)))
+            if key in result:matches.append((result[key]['value'],result[key]['basis'],0))
+            if matches and max(x[0] for x in matches)-min(x[0] for x in matches)<=max(.001,matches[0][0]*.001):
+                if key not in result:
+                    n,callout,page=matches[0];result[key]={'value':n,'status':'Predicted','basis':f'OpenAI named visual dimension, page {page}: {callout}'}
+            elif matches:result.pop(key,None)
     return result
 
 
@@ -213,7 +237,13 @@ def apply_roles(data):
         if old is not None:
             if abs(old['value']-item['value'])>max(.001,abs(old['value'])*.005):
                 conflicts.add(key);resolved.pop(key,None)
-        else: resolved[key]=item
+        else:
+            if category=='Piping' and key in {'length_mm','width_mm','thickness_mm','developed_length_mm'}:
+                direct=cloud.number(data.get(key))
+                if direct is not None and abs(direct-item['value'])>max(.001,item['value']*.005):
+                    conflicts.add(key);continue
+                data[key]=item['value']
+            resolved[key]=item
     data['stock_role_measurements']=resolved
     data['stock_role_conflicts']=sorted(conflicts)
     return data
