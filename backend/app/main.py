@@ -7929,6 +7929,13 @@ def list_audit():
 
 @app.get("/api/premium/kpis")
 def premium_kpis():
+    if PERSISTENCE_BACKEND == "firebase":
+        from app.firebase_store import repository
+        return repository().cached_read("premium:kpis", _premium_kpis_remote, 120)
+    return _premium_kpis_remote()
+
+
+def _premium_kpis_remote():
     quotes = load("quotations", [])
     actuals = load("actuals", [])
     approvals = load("approvals", [])

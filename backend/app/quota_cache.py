@@ -80,7 +80,10 @@ class PrivateCache:
         self.namespace = hashlib.sha256(namespace.encode()).hexdigest()
         self.path = None
         # Hosted ephemeral workers use memory only; do not pretend disk is durable.
-        if persistent and not (os.getenv('VERCEL') or os.getenv('RENDER') or os.getenv('SERVERLESS') == '1'):
+        hosted = bool(os.getenv('VERCEL') or os.getenv('RENDER') or os.getenv('SERVERLESS') == '1')
+        # Explicit opt-in only on a private mounted persistent volume.
+        hosted_disk = bool(os.getenv('RENDER') and os.getenv('QUOTATION_CACHE_DIR') and os.getenv('QUOTATION_CACHE_PERSISTENT_DISK','').lower() == 'true')
+        if persistent and (not hosted or hosted_disk):
             folder = Path(directory or os.getenv('QUOTATION_CACHE_DIR') or Path(__file__).resolve().parent.parent / 'quota_cache')
             try:
                 folder.mkdir(parents=True, exist_ok=True, mode=0o700)

@@ -1,0 +1,13 @@
+# V163 – Firebase quota efficiency
+
+Base: V162 pipe/rod axial extraction. This update does not replace Firebase or migrate existing documents.
+
+- All new JSON records use deterministic lossless gzip when smaller and within the conservative 600,000-byte inline threshold. Existing plain JSON, gzip JSON and blob pointers remain readable. Large incompressible records continue to use existing blob storage. Original PDFs, images and CAD files are stored unchanged and deduplicated by content hash.
+- Confirmed Rate Master/settings cache TTL defaults to 600 seconds (existing environment overrides remain authoritative). Dashboard KPI/statistics and bounded historical-weight reference reads reuse results for 120 seconds. Confirmed mutations invalidate relevant derived caches; workspace autosaves no longer invalidate unrelated metrics. Quotation history reads and mutation baselines remain authoritative and uncached by this change.
+- Existing browser-local workspace retention, deferred synchronization and quota circuit breaker remain enabled. No unconfirmed cloud write is reported successful. Cold-cache quota failure still requires quota recovery; do not treat starter prices as confirmed Rate Master prices. The existing automatic drawing extraction path can operate without cloud persistence, subject to AI/provider availability.
+- Optional private Render persistent disk: set `QUOTATION_CACHE_DIR` to a directory on an actual mounted private persistent disk, and `QUOTATION_CACHE_PERSISTENT_DISK=true`. Without this explicit configuration, hosted cache stays memory-only. Local private disk cache remains supported. Do not store cache on a public/shared filesystem. Render persistent disk may require a paid plan.
+- No new mandatory environment variables, no migrations, no existing database deletion. Only new or naturally updated records are compressed; avoid a quota-heavy historical rewrite. Keep existing environment files and backup records.
+- Standard Firestore Spark quota still applies: 50,000 document reads, 20,000 writes, 20,000 deletes per day and 1 GiB stored data. Compression reduces payload size, not per-document operation counts. See https://firebase.google.com/docs/firestore/quotas. Quotas reset around midnight Pacific. This release does not bypass Firebase limits or immediately restore an already exhausted quota.
+- History pagination and a durable offline synchronization outbox across devices are not introduced by this release; existing UI and flows are preserved.
+
+Deployment: replace backend files from this package and push through the existing GitHub/Render deployment. Frontend unchanged from V162. Preserve the .git directory and .env files. Verify quota recovery and a small test quotation before using production data.

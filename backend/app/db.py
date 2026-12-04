@@ -1651,11 +1651,12 @@ if PERSISTENCE_BACKEND == "firebase":
                 item=r.unpack(packed).get('sample')
                 if isinstance(item,dict): result.append(item)
             return result
-        return r.guard.run(read)
+        return r.cached_read('weight-training:100', lambda:r.guard.run(read)) if limit == 100 else r.guard.run(read)
 
     def list_learning_samples(limit=200):
         r=repository()
-        return r.guard.run(lambda:[r.unpack(s.to_dict()) for s in r.col("learning_samples").order_by("updated_at",direction="DESCENDING").limit(limit).stream(timeout=12,retry=None)])
+        read = lambda:r.guard.run(lambda:[r.unpack(s.to_dict()) for s in r.col("learning_samples").order_by("updated_at",direction="DESCENDING").limit(limit).stream(timeout=12,retry=None)])
+        return r.cached_read(f"learning:{limit}",read) if limit == 100 else read()
     def training_sample_exists(file_hash): return repository().get("training_samples",file_hash) is not None
     def save_learning_benchmark_source(file_hash, content, mime_type):
         r=repository()

@@ -55,7 +55,7 @@ class Repository:
         self.guard = QuotaGuard()
         self.cache = PrivateCache('firestore:'+os.getenv('FIREBASE_PROJECT_ID','')+':'+os.getenv('FIREBASE_WORKSPACE_ID','default'), directory=os.getenv('QUOTATION_CACHE_DIR'), persistent=bool(os.getenv('FIREBASE_PROJECT_ID')))
         self.cache_lock = RLock()
-        self.ttl = integer('FIREBASE_CACHE_TTL_SECONDS',120,10,900)
+        self.ttl = integer('FIREBASE_CACHE_TTL_SECONDS',600,10,900)
         self.master_fallbacks = {}
         self._upload_sessions = {}
         self.root = db.collection('quotation_app').document(os.getenv('FIREBASE_WORKSPACE_ID','default'))
@@ -119,8 +119,12 @@ class Repository:
         return target.read_bytes()
     def pack(self,value):
         raw = _json(value)
+        compressed = gzip.compress(raw, compresslevel=6, mtime=0)
+        # Keep payloads inline when the smaller lossless representation fits.
+        # Existing plain JSON and external blob references remain readable.
+        if len(compressed) < len(raw) and len(compressed) <= 600_000:
+            return {'gzip_json': compressed}
         if len(raw) <= 600_000:
-            # JSON string avoids Firestore nested-array / index limits.
             return {'json':raw.decode()}
         return {'blob':self.put_blob('payloads',raw,'application/json')}
     def unpack(self,data):
@@ -137,14 +141,36 @@ class Repository:
     def write(self,name,ident,payload,**meta):
         self.guard.check()
         packed=self.pack(payload)
-        if name=='rates' and isinstance(payload,dict) and 'json' in packed:
-            compressed=gzip.compress(packed['json'].encode('utf-8'),mtime=0)
-            if len(compressed)<len(packed['json'].encode('utf-8')):
-                packed={'gzip_json':compressed}
         record={'id':str(ident),**meta,**packed}
         self.guard.run(lambda: self.ref(name,ident).set(record,timeout=15,retry=None))
-        for key in ('stats','counts'): self.cache.remove(key)
+        self.invalidate_metrics(name)
         if name=='state': self.cache.remove('master:'+str(ident),disk=True)
+    def invalidate_metrics(self, name):
+        with self.cache_lock:
+            # Workspace autosaves must not invalidate dashboard/training snapshots.
+            if name in {'extractions','reviews','training_samples'}:
+                self.cache.remove('counts')
+            if name in {'extractions','reviews','training_samples','drawings','rates','revisions','quotations'}:
+                self.cache.remove('stats')
+            if name in {'quotations','actuals','approvals'}:
+                self.cache.remove('premium:kpis')
+            if name == 'learning_samples':
+                for limit in (100, 200): self.cache.remove(f'learning:{limit}')
+            if name == 'training_samples':
+                self.cache.remove('weight-training:100')
+
+    def cached_read(self, key, operation, ttl=120):
+        # Only read-only derived views use this cache, not write baselines.
+        with self.cache_lock:
+            self.guard.check()
+            cached = self.cache.get(key)
+            if cached and time()-cached[0] < ttl:
+                self.guard.hits += 1
+                return cached[1]
+            value = operation()
+            self.cache.put(key,value)
+            return value
+
     def _load_remote(self,name,default):
         if name in SINGLES:
             item=self.get('state',name)
@@ -212,6 +238,7 @@ class Repository:
             for ident in old.keys()-incoming.keys():
                 self.guard.run(lambda ident=ident:self.ref(name,ident).delete(timeout=12,retry=None))
             self.write('state','present:'+name,True)
+            self.invalidate_metrics(name)
             if name=='rates':
                 self.cache.put('master:rates',sorted(data,key=lambda x:(x.get('category',''),x.get('name',''),x.get('grade',''))),disk=True)
                 self.master_fallbacks.pop('rates',None)
@@ -237,9 +264,7 @@ class Repository:
                         settings[setting_field] = item['price']
                     else:
                         item['price'] = settings[setting_field]
-                raw = _json(item)
-                compressed = gzip.compress(raw, mtime=0)
-                packed = {'gzip_json': compressed} if len(compressed) < len(raw) else {'json': raw.decode()}
+                packed = self.pack(item)
                 meta = {key: old_record[key] for key in ('position','created_at','file_hash') if old_record and key in old_record}
                 transaction.set(ref, {'id': rate_id, **meta, **packed})
                 if settings is not None and write_setting:
@@ -256,6 +281,7 @@ class Repository:
                 self.cache.put('master:settings', settings, disk=True)
                 self.master_fallbacks.pop('settings', None)
             self.master_fallbacks.pop('rates', None)
+            self.invalidate_metrics('rates')
             return item
 
     def mutate_quotations(self, ids, operation):
@@ -280,7 +306,7 @@ class Repository:
                 transaction.delete(self.ref('quotations', ident))
             return result
         result = self.guard.run(lambda: update(self.db.transaction()))
-        for key in ('stats', 'counts'): self.cache.remove(key)
+        self.invalidate_metrics('quotations')
         return result
 
     def delete_quotation_ids(self, ids):
@@ -297,8 +323,7 @@ class Repository:
                 batch.delete(self.ref('quotations', ident))
             batch.commit(timeout=25, retry=None)
         self.guard.run(commit)
-        for key in ('stats', 'counts'):
-            self.cache.remove(key)
+        self.invalidate_metrics('quotations')
         return ids
 
     def append(self,name,item):
@@ -315,21 +340,20 @@ class Repository:
         matches=self.guard.run(lambda:[s.to_dict() for s in self.col(name).where(filter=FieldFilter('file_hash','==',file_hash)).stream(timeout=12,retry=None)])
         return self.unpack(max(matches,key=lambda x:(x.get('created_at',''),x['id']))) if matches else None
     def counts(self):
-        cached=self.cache.get('counts')
-        if cached and time()-cached[0]<60: return cached[1]
+        return self.cached_read('counts', self._counts_remote, 120)
+    def _counts_remote(self):
         e=self.entries('extractions')
         result={'extractions':len(e),'reviews':len(self.entries('reviews')),'training_samples':len(self.entries('training_samples')),'unique_files':len({x.get('file_hash') for x in e if x.get('file_hash')})}
-        self.cache.put('counts',result)
         return result
     def stats(self):
-        cached=self.cache.get('stats')
-        if cached and time()-cached[0]<60: return cached[1]
+        return self.cached_read('stats', self._stats_remote, 120)
+    def _stats_remote(self):
         result=self.counts()
-        for name in ('drawings','rates','revisions','quotations'): result[name]=len(self.entries(name))
+        for name in ('drawings','rates','revisions'): result[name]=len(self.entries(name))
         quotes=self.load('quotations',[]); reviews=self.load('reviews',[])
+        result['quotations']=len(quotes)
         result['quotation_items']=sum(len(x.get('items') or [x]) for x in quotes)
         result['cost_rows']=sum(len(i.get('rows') or []) for x in quotes for i in (x.get('items') or [x]))+sum(len(x.get('rows') or []) for x in reviews)
-        self.cache.put('stats',result)
         return result
     @staticmethod
     def _draft_payload(payload):
@@ -368,7 +392,7 @@ class Repository:
                 self._remember_upload_session(session_id)
             existing=self.get('workspace_files',ident)
             if existing:
-                saved=self.unpack(existing) if ('json' in existing or 'blob' in existing) else existing
+                saved=self.unpack(existing) if any(k in existing for k in ('json','gzip_json','blob')) else existing
                 if all(saved.get(k)==v for k,v in result.items()) and saved.get('mime_type')==mime_type:
                     # Render local storage can disappear on restart. Re-upload
                     # supplied bytes rather than acknowledge a missing source.
