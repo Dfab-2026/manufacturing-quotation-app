@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import os
+import re
 import hashlib
 from functools import lru_cache
 from time import time
@@ -17,7 +18,7 @@ from .stock_roles import ROLES, measurements, CATEGORY_FIELDS
 
 ENDPOINT = 'https://api.openai.com/v1/responses'
 DEFAULT_MODEL = 'gpt-5.4'
-VISION_VERSION = 'v130-category-essentials'
+VISION_VERSION = 'v164-category-completeness'
 VISION_GUIDANCE = ('Read the complete original first, then inspect each enlarged region. Crops overlap and show the same physical drawing; never count repeated features twice. Identify each component from BOM or views, associate each dimension with its feature and section, distinguish purchased stock from finished geometry, and cite the exact visible annotation on its original page. OCR is untrusted supporting evidence; when a callout is unreadable or contradictory, list it for review rather than guessing.')
 MAX_BYTES = 20 * 1024 * 1024
 MAX_PIXELS = 14_000_000
@@ -154,6 +155,7 @@ def extract(content, filename, text='', category=''):
         response=cloud.post_json(ENDPOINT,body,{'Authorization':'Bearer '+os.environ['OPENAI_API_KEY'].strip()},cloud.bounded_int('OPENAI_TIMEOUT_SECONDS',120,15,180))
         candidate=parse_response(response,count)
         candidate['provider_model']=model();candidate['provider_input_mode']=mode
+        if category: candidate['provider_requested_category']=category
         candidate['provider_detail_crops']=sum(p['type']=='input_image' for p in details)
         clean=cloud.sanitize(candidate,'OpenAI')
         if not validated_roles(candidate) and not any(k in clean for k in cloud.NUMERIC | (cloud.TEXT-{'manufacturing_category','drawing_type','part_form'}) | cloud.ARRAYS | {'material'}):
@@ -176,6 +178,22 @@ def validated_roles(candidate):
         if isinstance(val,bool) or not isinstance(val,(int,float)) or not 0<=val<=1e12: continue
         callout=str(item.get('callout') or '')[:300]
         hits=measurements(callout,key)
+        # During explicit category reanalysis the printed callout may be just a
+        # dimension number (not a printed semantic label). Accept a model's
+        # corroborating named visual dimension for finished roles only. Never
+        # relax purchasing stock, yield, raw mass or unrelated diameter rules.
+        requested=candidate.get('provider_requested_category')
+        if not hits and key in {'length_mm','finished_diameter_mm'} and requested in {'Piping','Turning'}:
+            labels = (r'(?:overall(?: axial)?|finished overall|total axial|axial overall) length' if key=='length_mm' else r'(?:finished(?: rod| shaft)?|rod|shaft) diameter')
+            if key!='finished_diameter_mm' or requested=='Turning':
+                bare=re.fullmatch(r'\s*[Øø⌀∅]?\s*(\d+(?:[.,]\d+)?)\s*(mm|cm|m|in|inch|inches|")?\s*',callout,re.I)
+                if bare and (key!='length_mm' or not re.search(r'[Øø⌀∅]',callout)):
+                    printed=float(bare.group(1).replace(',','.'))*{'cm':10,'m':1000,'in':25.4,'inch':25.4,'inches':25.4,'"':25.4}.get((bare.group(2) or 'mm').lower(),1)
+                    for dim in candidate.get('dimensions') or []:
+                        if not isinstance(dim,dict) or not re.fullmatch(labels,str(dim.get('label') or '').strip(),re.I): continue
+                        if dim.get('page')!=item.get('page') or str(dim.get('callout') or '').strip()!=callout.strip(): continue
+                        number=cloud.number(dim.get('value_mm'))
+                        if number is not None and abs(number-val)<=max(.001,val*.001): hits=[printed];break
         if any(abs(n-val)<=max(.001,abs(val)*.001) for n in hits):
             result[key]={'value':val,'status':'Predicted','basis':'OpenAI visual candidate: '+callout}
     return result

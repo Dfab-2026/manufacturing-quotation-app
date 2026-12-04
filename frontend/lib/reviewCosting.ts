@@ -63,6 +63,58 @@ export function stockValue(data:AIExtraction,key:string):string {
  const labels=(aliases[key]||[key.replace(/_mm2?$|_kg$/,'').replace(/_/g,' ')]).map(norm);
  const values=[...new Set((data.dimensions||[]).filter(d=>labels.includes(norm(d.label))&&Number(d.value_mm)>0).map(d=>Number(d.value_mm)))];return values.length===1?String(values[0]):'';
 }
+// Called only after the original file hash and requested category are verified.
+// New evidence wins. Prior same-source measurements fill gaps, not conflicts.
+export function recoverReanalysisInputs(fresh:AIExtraction, previous:AIExtraction, nextDrawing:DrawingDetails, oldDrawing:DrawingDetails, category:string):AIExtraction {
+ const roles={...fresh.stock_role_measurements};
+ const next:AIExtraction={...fresh,stock_role_measurements:roles};
+ const same=previous.manufacturing_category===category;
+ const finished=new Set(['length_mm','finished_diameter_mm']);
+ const keys=new Set([...(stockFields[category]||[]).map(([key])=>key),'thickness_mm']);
+ const blocked=(key:string)=>fresh.stock_role_conflicts?.includes(key)||(fresh.conflicting_fields||[]).some(x=>{
+   const names=[key,key.replace(/_mm2?$|_kg$/,'').replace(/_/g,' '),...(aliases[key]||[])];return names.some(n=>norm(n)===norm(x));
+ });
+ for(const key of keys){
+   if(blocked(key)||stockValue(next,key)!==''||fresh.manual_review_fields?.[key]||key in (fresh.manufacturing_review_fields||{}))continue;
+   if(previous.stock_role_conflicts?.includes(key)||(previous.conflicting_fields||[]).some(x=>[key,key.replace(/_mm2?$|_kg$/,'').replace(/_/g,' '),...(aliases[key]||[])].some(n=>norm(n)===norm(x))))continue;
+   const prior=previous.stock_role_measurements?.[key];
+   if(!same && !finished.has(key))continue;
+   if(!same && !((previous.dimensions||[]).some(d=>key==='length_mm'?/^(?:overall(?: axial)?|finished overall|total axial|axial overall) length$/i.test(String(d.label||'')):/^(?:finished(?: rod| shaft)?|rod|shaft) diameter$/i.test(String(d.label||''))) || (prior?.basis && (key==='length_mm'?/overall|axial/i.test(prior.basis):/finished|rod|shaft/i.test(prior.basis)))))continue;
+   // Do not recycle formula-derived, manual or category-specific stock guesses.
+   if(prior?.formula||previous.manual_review_fields?.[key]||key in (previous.manufacturing_review_fields||{}))continue;
+   const text=stockValue(previous,key);
+   if(key==='section_profile'&&text){(next as Record<string,unknown>).section_profile=text;continue;}
+   const value=Number(text);
+   if(!text||!Number.isFinite(value)||value<0||(value===0&&!(['stock_id_mm','other_components_weight_kg'].includes(key)&&prior?.status==='Extracted')))continue;
+   roles[key]={value,status:'Predicted',basis:'Previous extraction of the same source: '+(prior?.basis||key)};
+   (next as Record<string,unknown>)[key]=value;
+ }
+ // Common identity fields are independent of the selected costing interpretation.
+ for(const key of ['drawing_no','revision','description','material'] as const){
+   if(reviewText(nextDrawing[key])||blocked(key)||!reviewText(oldDrawing[key]))continue;
+   nextDrawing[key]=oldDrawing[key];
+   if(previous.manual_review_fields?.[key])next.manual_review_fields={...next.manual_review_fields,[key]:true};
+   if(key==='material')next.material=previous.material;
+   else next[key]=oldDrawing[key];
+ }
+ if(!nextDrawing.thickness_mm&&same&&!blocked('thickness_mm')&&roles.thickness_mm?.value>0)nextDrawing.thickness_mm=roles.thickness_mm.value;
+ // Printed weight is independent of costing category; never copy a geometry or history prediction.
+ if(!nextDrawing.weight_kg&&!fresh.weight_kg&&!fresh.drawing_stated_weight_kg&&!fresh.drawing_weight_candidate_kg&&!blocked('weight_kg')&&!(fresh.conflicting_fields||[]).some(x=>/weight|mass/i.test(x))&&previous.drawing_stated_weight_kg&&previous.drawing_stated_weight_kg>0&&!(previous.conflicting_fields||[]).some(x=>/weight|mass/i.test(x))){
+   next.drawing_stated_weight_kg=previous.drawing_stated_weight_kg;next.weight_kg=previous.drawing_stated_weight_kg;next.weight_source='drawing_stated';nextDrawing.weight_kg=previous.drawing_stated_weight_kg;
+ }
+ return next;
+}
+
+// Equality is valid only for a positively identified straight single tube.
+function straightTubeLength(data:AIExtraction,drawing:DrawingDetails,category:string,key:string):number {
+ if(category!=='Piping'||data.category_reanalysis!=='Piping'||!['length_mm','developed_length_mm'].includes(key))return 0;
+ const form=`${data.part_form||''} ${drawing.description||''}`;
+ const safe=/\bstraight\b/i.test(form)&&/\b(?:pipe|tube)\b/i.test(form)&&!data.assembly_parts?.length&&!data.bends?.length&&!data.purchased_callouts?.length&&!data.assembly_weight_includes_purchased_parts&&!/assembly|spool|flange|reducer|adapto?r|elbow|tee|manifold|bend|curved|rectangular|square|weldment/i.test(form)&&!(data.stock_role_conflicts||[]).some(k=>/length/.test(k))&&!(data.conflicting_fields||[]).some(k=>/length/i.test(k));
+ if(!safe)return 0;
+ const other=key==='length_mm'?'developed_length_mm':'length_mm';
+ if(data.stock_role_measurements?.[other]?.formula==='straight_tube_length')return 0;
+ return Number(reviewPositive(stockValue(data,other)))||0;
+}
 // Recompute only V134 formula predictions, never overwrite extracted or manually entered values.
 export function refreshCategoryPredictions(data:AIExtraction,drawing:DrawingDetails):AIExtraction {
  if(!data.category_reanalysis && data.manufacturing_category!=='Piping' && !Object.values(data.stock_role_measurements||{}).some(r=>r.formula))return refreshInversePredictions(data,drawing);
@@ -70,6 +122,16 @@ export function refreshCategoryPredictions(data:AIExtraction,drawing:DrawingDeta
  const next:AIExtraction={...data,stock_role_measurements:roles};
  const p=(key:string)=>Number(reviewPositive(stockValue(next,key)))||0;
  const manual=(key:string)=>!!data.manual_review_fields?.[key]||key in (data.manufacturing_review_fields||{});
+ // Recalculate saved straight-length predictions from independent inputs.
+ for(const [key,role] of Object.entries(roles))if(role.formula==='straight_tube_length'){
+  delete roles[key];if(!manual(key))(next as Record<string,unknown>)[key]=null;
+ }
+ for(const key of ['length_mm','developed_length_mm']){
+  if(manual(key)||stockValue(next,key)!=='')continue;
+  const value=straightTubeLength(next,drawing,data.manufacturing_category||'',key);
+  if(value>0){roles[key]={value,status:'Predicted',basis:'Straight single tube: axial length equals developed centreline length',formula:'straight_tube_length'};(next as Record<string,unknown>)[key]=value;}
+ }
+
  const conflict=(data.conflicting_fields||[]).some(x=>/diameter|thickness/i.test(x))||(data.stock_role_conflicts||[]).some(x=>/diameter|thickness/i.test(x));
  const safePipe=(data.manufacturing_category==='Piping'||data.category_reanalysis==='Piping')&&!data.assembly_parts?.length&&!/assembly|spool|flange|reducer|adapto?r|elbow|tee|manifold|rectangular|square|\brhs\b|\bshs\b/i.test(`${drawing.description||''} ${data.part_form||''}`)&&!conflict;
  if(safePipe){
@@ -81,7 +143,7 @@ export function refreshCategoryPredictions(data:AIExtraction,drawing:DrawingDeta
   if(id>0&&t>0&&!od&&!manual('outside_diameter_mm'))roles.outside_diameter_mm={value:id+2*t,status:'Predicted',basis:'ID + 2 × wall thickness',formula:'pipe_od'};
  }
  for(const [key,role] of Object.entries(roles)) {
-  if(!role.formula||role.formula==='inverse_geometry')continue;
+  if(!role.formula||role.formula==='inverse_geometry'||role.formula==='straight_tube_length')continue;
   if(data.manual_review_fields?.[key]||key in (data.manufacturing_review_fields||{})){delete roles[key];continue;}
   const od=p('outside_diameter_mm'),id=p('inside_diameter_mm'),t=Number(reviewPositive(drawing.thickness_mm))||0;
   const conflict=(data.conflicting_fields||[]).some(x=>/diameter|thickness/i.test(x))||(data.stock_role_conflicts||[]).some(x=>/diameter|thickness/i.test(x));
@@ -159,6 +221,8 @@ export function reviewFieldValue(data:AIExtraction,drawing:DrawingDetails,catego
  if(key==='weight_kg'&&category==='Additive Manufacturing'&&p('volume_mm3')>0&&stockDensity(drawing.material)>0)return String(p('volume_mm3')*stockDensity(drawing.material)/1e9);
  if(key==='blank_area_mm2'&&category==='Sheet Metal'&&p('flat_length_mm')>0&&p('flat_width_mm')>0)return String(p('flat_length_mm')*p('flat_width_mm'));
  if(key==='blank_area_mm2'&&category==='Plate Fabrication'&&p('length_mm')>0&&p('width_mm')>0)return String(p('length_mm')*p('width_mm'));
+ const straight=straightTubeLength(data,drawing,category,key);if(straight>0)return String(straight);
+
  // Only for a single round tube, not an assembly, flange or rectangular section.
  if(key!=='thickness_mm'&&category==='Piping'&&!data.assembly_parts?.length&&!/assembly|spool|flange|reducer|adapto?r|elbow|tee|manifold|rectangular|square|\brhs\b|\bshs\b/i.test(`${drawing.description} ${data.part_form||''}`)&& !(data.conflicting_fields||[]).some(f=>/thickness|diameter/i.test(f))) {
    const t=simpleReviewThickness(data,drawing,category),od=p('outside_diameter_mm'),id=p('inside_diameter_mm');
@@ -238,6 +302,9 @@ export function reviewWeights(data:AIExtraction|null|undefined,drawing:DrawingDe
   if(category==='Piping'&&!/flange|reducer|adapto?r|elbow|tee|rectangular|square|\brhs\b|\bshs\b/i.test(`${drawing.description} ${d.part_form||''}`)) {
    const od=p('outside_diameter_mm'),id=p('inside_diameter_mm'),len=p('developed_length_mm');
    if(od>id&&id>0&&len>0&&(!t||Math.abs((od-id)/2-t)<.05)) {v=Math.PI*(od*od-id*id)/4*len;predictionBasis='Same-section tube geometry × material density';}
+  }
+  if(category==='Turning'&&d.category_reanalysis==='Turning'&&/\bsolid\b/i.test(`${d.part_form||''} ${drawing.description||''}`)&&/\b(?:rod|shaft|bar|cylinder)\b/i.test(`${d.part_form||''} ${drawing.description||''}`)&&!/hollow|bore|step|taper|thread|groove|keyway|assembly/i.test(`${d.part_form||''} ${drawing.description||''}`)&&!d.holes?.length&&!d.slots?.length&&!d.threads?.length&&!d.purchased_callouts?.length){
+   const dia=p('finished_diameter_mm'),len=p('length_mm');if(dia>0&&len>0){v=Math.PI*dia*dia*len/4;predictionBasis='Solid cylindrical finished envelope × density; approximate gross weight, confirm machining features';}
   }
   if(category==='Extrusion') {v=p('cross_section_mm2')*p('developed_length_mm');predictionBasis='Profile cross-section × developed length × density';}
   if(category==='Additive Manufacturing') {v=positive(stockValue(d,'volume_mm3'));predictionBasis='Finished solid volume × material density';}

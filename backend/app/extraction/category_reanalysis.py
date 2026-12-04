@@ -23,7 +23,10 @@ def category_focus(category):
     return ('USER SELECTED COSTING CATEGORY: '+category+'. Prioritize '+FOCUS[category]+'. '
             'Extract these roles from current original drawing evidence; do not relabel finished geometry as purchasing stock. '
             'Keep independently detected physical form; do not invent a geometry, dimensions, yields or quantities. '
-            'Return null for unavailable or conflicting values.')
+            'Inspect every field for the selected category again, including original page dimensions and section views. '
+            'For an unlabeled finished axial length or rod diameter, return both the scalar and the named dimensions entry with the same printed callout and page. '
+            'Where a defensible estimate is possible, report the supporting current-drawing measurements and geometry so the server can calculate it. '
+            'Return null for genuinely unavailable or conflicting values; never invent stock sizes or machining allowances.')
 
 def positive(value):
     try:

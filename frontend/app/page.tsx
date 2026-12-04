@@ -11,7 +11,7 @@ import { cleanExtractedFeatures, costInputMissing, costInputLabel } from "@/lib/
 import { showCostFeature, showCostThickness } from "@/lib/costSheetVisibility";
 import { reviewFeatureRows, purchasedReviewItems, fillMissingStandardRates, ensureProcessCost, processReleaseIssue } from "@/lib/reviewFeatures";
 import {synchronizeReviewDimensions, mergeCostSheetEngineeringEdit,preserveCostSheetMaterialRow} from "@/lib/costSheetReview";
-import { ensureMaterialCost, materialReleaseIssue, applyStockPricing, normalizeSingleSolidParts, repairMissingMaterialQuantity, fillMissingMaterialRates, resolvedDrawingMaterial, reviewedMaterialRows, stockDensity, matchingRate, reviewText, reviewPositive, stockFields, stockValue, reviewNeedsThickness, simpleReviewThickness, reviewFieldStatus, reviewWeights, reviewMaterialBasis, refreshCategoryPredictions, reviewFieldValue, simpleStockFields } from "@/lib/reviewCosting";
+import { ensureMaterialCost, materialReleaseIssue, applyStockPricing, normalizeSingleSolidParts, repairMissingMaterialQuantity, fillMissingMaterialRates, resolvedDrawingMaterial, reviewedMaterialRows, stockDensity, matchingRate, reviewText, reviewPositive, stockFields, stockValue, reviewNeedsThickness, simpleReviewThickness, reviewFieldStatus, reviewWeights, reviewMaterialBasis, refreshCategoryPredictions, reviewFieldValue, simpleStockFields, recoverReanalysisInputs } from "@/lib/reviewCosting";
 import { categories, scopes, scopedRows, categoryOf } from "@/lib/manufacturing";
 import { validQuotationCategory, categoryMismatch, categoryNeedsConfirmation } from "@/lib/quotationCategory";
 import { DrawingEvidenceDisclosure } from "@/components/DrawingEvidence";
@@ -3979,7 +3979,8 @@ export default function Page() {
       }
       const result = response;
       const nextDrawing = {...result.drawing, quantity:drawing.quantity};
-      const raw: AIExtraction = refreshCategoryPredictions(cleanExtractedFeatures({...result.ai_raw, product_quantity:nextDrawing.quantity, quotation_scope: previous.ai_raw?.quotation_scope || scopes[0]}),nextDrawing);
+      const recovered = recoverReanalysisInputs(result.ai_raw || {}, previous.ai_raw || {}, nextDrawing, drawing, target);
+      const raw: AIExtraction = refreshCategoryPredictions(cleanExtractedFeatures({...recovered, product_quantity:nextDrawing.quantity, quotation_scope: previous.ai_raw?.quotation_scope || scopes[0]}),nextDrawing);
       nextDrawing.thickness_mm = simpleReviewThickness(raw,nextDrawing,target);
       const weight = reviewWeights(raw,nextDrawing,target);
       nextDrawing.weight_kg = weight.effective;
@@ -4007,7 +4008,8 @@ export default function Page() {
       setDfmReports(current=>current.filter(item=>item.file_hash!==result.file_hash));
       setBomReports(current=>current.filter(item=>item.file_hash!==result.file_hash));
       acceptParallelArtifacts(nextWorkspace);
-      setMsg(`Reanalysis complete for ${target}. Check predicted and missing values before continuing.`);
+      const missing = simpleStockFields(raw,target).filter(([key])=>reviewFieldValue(raw,nextDrawing,target,key)==='').map(([,label])=>label);
+      setMsg(`Reanalysis complete for ${target}. ${missing.length ? `Review required: ${missing.join(", ")}. ` : "Engineering inputs populated. "}Check predicted values before continuing.`);
     } catch (error) {
       setMsg(`Reanalysis failed. Previous review retained. ${error instanceof Error ? error.message : "Try again."}`);
     } finally {
