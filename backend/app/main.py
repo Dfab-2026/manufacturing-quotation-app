@@ -541,6 +541,9 @@ def integrations_status():
 
 
 class Drawing(BaseModel):
+    quotation_scope: str | None = None
+    manufacturing_category: str | None = None
+    weight_basis: str | None = None
     drawing_no: str
     revision: str
     description: str
@@ -673,6 +676,7 @@ class ActualCostReq(BaseModel):
 
 
 class ApprovalReq(BaseModel):
+    items: list[BatchQuoteItem] = Field(default_factory=list)
     quote_id: str = ""
     drawing_no: str = ""
     action: Literal["approve", "reject", "revision"]
@@ -3596,6 +3600,14 @@ def find_material_rate_from_ai(ai_data: dict) -> dict | None:
     combined = _norm(f"{family} {grade} {spec}")
     if not combined or combined in {"NOTDETECTED", "UNKNOWN", "PREDICTEDREVIEWREQUIRED"}: return None
 
+    stainless = re.search(r'(?:AISI|SUS|SS|STAINLESSSTEEL)(201|202|304L?|316L?|321|430)(?![0-9L])', combined)
+    if not stainless:
+        stainless = re.fullmatch(r'(201|202|304L?|316L?|321|430)(?:SS)?', _norm(grade or family))
+    if stainless:
+        canonical = stainless.group(1)
+        matches = [r for r in rates_list() if r.get('active', True) and r.get('category') == 'MATERIAL' and str(r.get('unit','')).lower() in ('kg','kgs','kilogram','kilograms','inr/kg','₹/kg') and re.fullmatch(r'(?:AISI|SUS|SS)?'+canonical, _norm(r.get('grade') or r.get('name')))]
+        return matches[0] if len(matches)==1 else None
+
     if 'COLDROLLED' in combined:
         found = rate_by_id('MAT-CRS-MANUAL')
         if found: return found
@@ -3623,7 +3635,7 @@ def find_material_rate_from_ai(ai_data: dict) -> dict | None:
         "5052H32": "MAT-AL-5052",
     }
 
-    for alias, rate_id in aliases.items():
+    for alias, rate_id in sorted(aliases.items(), key=lambda pair: -len(pair[0])):
         if alias in combined:
             found = rate_by_id(rate_id)
             if found:
@@ -4422,7 +4434,7 @@ def ai_result_to_rows(ai_data: dict, drawing: Drawing) -> list[Row]:
         # Drawing-stated mass and exact STEP solid-volume mass are stronger than
         # a stock-envelope estimate. Keep the existing blank logic for ordinary
         # PDF/sheet flows, but use physical STEP mass for STEP material costing.
-        internal_material_basis = None if (has_stated_weight or has_cad_solid_weight) else _internal_sheet_material_basis(
+        internal_material_basis = None if (has_stated_weight or has_cad_solid_weight or ai_data.get("weight_source")=="historical_prediction") else _internal_sheet_material_basis(
             ai_data,
             drawing,
         )
@@ -4477,6 +4489,10 @@ def ai_result_to_rows(ai_data: dict, drawing: Drawing) -> list[Row]:
             )
         )
 
+        if ai_data.get('weight_source') == 'historical_prediction':
+            costing_qty = drawing.weight_kg * max(1, drawing.quantity)
+            material_basis_note = 'Historical estimate · confirm finished kg per piece × quantity'
+            material_row_conf = 'Estimated'
         if ai_data.get('assembly_weight_includes_purchased_parts'):
             costing_qty = 0
             material_basis_note = 'Tube stock weight required; assembly mass includes end fittings'
@@ -7102,6 +7118,27 @@ async def analyze(background_tasks: BackgroundTasks, file: UploadFile = File(...
         ai_raw = clean_extracted_features(ai_raw)
         if rows and all(row.id.startswith(("ai-", "recommended-process-", "lab-", "bom-purchase-auto-")) for row in rows) or ai_raw.get("manufacturing_category") == "Standard Components":
             rows = ai_result_to_rows(ai_raw, drawing)
+    if not preserve_saved_review and not positive(drawing.weight_kg):
+        try:
+            from app.weight_history import historical_weight
+            # Do not fetch historical records unless there is a plausible matchable category.
+            from app.weight_history import FIELDS, confirmed_training_references
+            from app.db import list_weight_training_metadata
+            if ai_raw.get('manufacturing_category') in FIELDS:
+                references = await run_in_threadpool(list_learning_samples, 100)
+                historical = historical_weight(ai_raw, drawing.model_dump(), references)
+                if not historical:
+                    training = await run_in_threadpool(list_weight_training_metadata, 100)
+                    historical = historical_weight(ai_raw, drawing.model_dump(), references + confirmed_training_references(training))
+                if historical:
+                    ai_raw['historical_weight'] = historical
+                    ai_raw['weight_source'] = 'historical_prediction'
+                    ai_raw['weight_kg'] = historical['weight_kg']
+                    drawing.weight_kg = historical['weight_kg']
+                    rows = ai_result_to_rows(ai_raw, drawing)
+        except Exception as exc:
+            warnings.append('Historical weight reference unavailable; review missing weight manually.')
+            print(f'[WEIGHT HISTORY WARNING] {type(exc).__name__}')
     try:
         ai_raw["extraction_coverage"] = coverage(drawing.model_dump(), ai_raw)
     except (ValueError, TypeError, AttributeError):
@@ -7812,15 +7849,35 @@ def list_actual_costs():
     return rows if isinstance(rows, list) else []
 
 
+def require_material_release(drawing: Drawing, rows: list[Row]):
+    # Older document/history clients did not carry scope. Preserve their legacy
+    # exports; the current quotation workflow always supplies explicit scope.
+    if drawing.quotation_scope != 'Complete manufacturing' or drawing.manufacturing_category == 'Standard Components':
+        return
+    from app.weight_history import number
+    material = [r for r in rows if r.category.upper() == 'MATERIAL']
+    if not drawing.material.strip() or _norm(drawing.material) in ('NOTDETECTED','UNKNOWN','PREDICTEDREVIEWREQUIRED','REVIEWREQUIRED','MATERIAL','NA'):
+        raise HTTPException(422, 'Material grade required before quotation release.')
+    if str(drawing.weight_basis or '').startswith('Conflicting weight'):
+        raise HTTPException(422, 'Resolve conflicting weight sources before quotation release.')
+    if not number(drawing.weight_kg) or drawing.quantity < 1:
+        raise HTTPException(422, 'Positive weight per piece and order quantity required before quotation release.')
+    if not material or any(not number(r.costingQty) or not number(r.rate) or not number(r.cost) or not r.unit.strip() or abs(r.cost-r.costingQty*r.rate)>max(.01,r.cost*.000001) for r in material):
+        raise HTTPException(422, 'Complete raw material quantity and rate before quotation release.')
+
+
 @app.post("/api/premium/approvals")
 def save_approval(value: ApprovalReq):
+    if value.action == "approve":
+        for item in value.items:
+            require_material_release(item.drawing,item.rows)
     rows = load("approvals", [])
     if not isinstance(rows, list):
         rows = []
     item = {
         "id": "APR-" + uuid.uuid4().hex[:10].upper(),
         "created_at": now(),
-        **value.model_dump(),
+        **value.model_dump(exclude={"items"}),
     }
     rows.insert(0, item)
     save("approvals", rows[:2000])
@@ -7896,6 +7953,8 @@ def commit_history(ids, operation):
 
 @app.post("/api/quotations")
 def add_quote(value: QuoteReq):
+    if "draft" not in value.status.lower():
+        require_material_release(value.drawing,value.rows)
     record = {
         "id": "Q-" + datetime.now().strftime("%Y%m%d") + "-" + uuid.uuid4().hex[:12].upper(),
         "created_at": now(),
@@ -7922,6 +7981,9 @@ def add_quote(value: QuoteReq):
 
 @app.post("/api/quotations/batch")
 def add_batch_quote(value: BatchSaveReq):
+    if "draft" not in value.status.lower():
+        for item in value.items:
+            require_material_release(item.drawing,item.rows)
     if not value.items:
         raise HTTPException(status_code=400, detail="No drawings supplied.")
 
@@ -8233,6 +8295,7 @@ def _archive_export(payload: bytes, filename: str, mime: str) -> None:
 
 @app.post("/api/export/pdf")
 def pdf(value: PdfReq):
+    require_material_release(value.drawing,value.rows)
     # Customer quotation uses the reviewed selling price; no reference-project
     # prices are injected by document rendering.
     payload = make_quotation_pdf(
@@ -8495,6 +8558,8 @@ def _render_merged_batch_pdf(
 
 @app.post("/api/export/pdf-batch")
 def batch_pdf(value: BatchPdfReq):
+    for item in value.items:
+        require_material_release(item.drawing,item.rows)
     if not value.items:
         raise HTTPException(status_code=400, detail="No drawings supplied.")
 

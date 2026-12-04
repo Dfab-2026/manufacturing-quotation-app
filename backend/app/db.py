@@ -1544,6 +1544,12 @@ def get_learning_sample(file_hash):
         return row.payload if row else None
 
 
+def list_weight_training_metadata(limit=100):
+    # Read only metadata, never the original drawings or attachments.
+    with SessionLocal() as session:
+        return list(session.scalars(select(TrainingSampleRecord.payload).order_by(TrainingSampleRecord.created_at.desc()).limit(limit)))
+
+
 def list_learning_samples(limit=200):
     with SessionLocal() as session:
         return list(session.scalars(select(LearningSampleRecord.payload).order_by(LearningSampleRecord.updated_at.desc()).limit(limit)))
@@ -1632,6 +1638,21 @@ if PERSISTENCE_BACKEND == "firebase":
         repository().write("learning_samples", record["file_hash"], record, updated_at=record["updated_at"])
     def get_learning_sample(file_hash):
         r=repository(); item=r.get("learning_samples",file_hash); return r.unpack(item) if item else None
+    def list_weight_training_metadata(limit=100):
+        r=repository()
+        def read():
+            records = r.col("training_samples").order_by("created_at", direction="DESCENDING").limit(limit).stream(timeout=12,retry=None)
+            result=[]
+            for snap in records:
+                packed=snap.to_dict()
+                # Legacy large records may reference ephemeral local files. Skip
+                # these rather than downloading any blobs for a weight estimate.
+                if 'blob' in packed: continue
+                item=r.unpack(packed).get('sample')
+                if isinstance(item,dict): result.append(item)
+            return result
+        return r.guard.run(read)
+
     def list_learning_samples(limit=200):
         r=repository()
         return r.guard.run(lambda:[r.unpack(s.to_dict()) for s in r.col("learning_samples").order_by("updated_at",direction="DESCENDING").limit(limit).stream(timeout=12,retry=None)])

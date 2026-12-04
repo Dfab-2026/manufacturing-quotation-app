@@ -775,7 +775,7 @@ export async function saveActualCost(payload: { drawing: DrawingDetails; quoted_
   });
 }
 
-export async function savePremiumApproval(payload: { quote_id?: string; drawing_no?: string; action: "approve" | "reject" | "revision"; role?: string; note?: string }) {
+export async function savePremiumApproval(payload: { quote_id?: string; drawing_no?: string; action: "approve" | "reject" | "revision"; role?: string; note?: string; items?: BatchQuoteItem[] }) {
   return j("/api/premium/approvals", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

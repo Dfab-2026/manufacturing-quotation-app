@@ -1,4 +1,7 @@
 export type DrawingDetails = {
+  quotation_scope?: string;
+  manufacturing_category?: string;
+  weight_basis?: string;
   drawing_no: string;
   revision: string;
   description: string;
@@ -162,6 +165,7 @@ export type AIExtraction = {
   thickness_mm?: number | null;
   weight_kg?: number | null;
   weight_source?: string;
+  historical_weight?: {weight_kg:number;category:string;material:string;dimensions:Record<string,number>;sample_count:number;basis:string};
   drawing_stated_weight_kg?: number;
   drawing_weight_candidate_kg?: number;
   weight_prediction?: {

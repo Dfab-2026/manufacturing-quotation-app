@@ -251,9 +251,11 @@ export function reviewWeights(data:AIExtraction|null|undefined,drawing:DrawingDe
  // Visual reading is distinguished from native/OCR confirmation. Never promote
  // a generic model prediction to a printed weight. A manual edit is authoritative
  // for the working review only, and leaves the source values intact.
- const effective=manual?positive(drawing.weight_kg):printed||visual||(!conflict?(predicted||candidate):0);
- const source=manual?'Manual':printed?'Drawing stated':effective&&visual?'AI-read drawing weight':effective&&predicted?'Predicted / CAD':effective&&candidate?'Detected weight — unverified':'Not available';
- return {printed,visual,predicted,predictionBasis,candidate,effective,source,conflict};
+ const history=d.historical_weight;
+ const historical=history&&history.category===category&&materialIdentity(history.material)===materialIdentity(drawing.material)&&!geometryEdited&&!geometryConflict&&!conflict&&history.sample_count>=2&&Object.keys(history.dimensions).length>=2&&Object.entries(history.dimensions).every(([key,value])=>{const current=key==='thickness_mm'?drawing.thickness_mm:Number(reviewFieldValue(d,drawing,category,key));return current>0&&value>0&&Math.abs(current-value)<=Math.max(.001,value*.000001);})?positive(history.weight_kg):0;
+ const effective=manual?positive(drawing.weight_kg):printed||visual||(!conflict?(predicted||historical||candidate):0);
+ const source=manual?'Manual':printed?'Drawing stated':effective&&visual?'AI-read drawing weight':effective&&predicted?'Predicted / CAD':effective&&historical?'Historical estimate — confirm':effective&&candidate?'Detected weight — unverified':'Not available';
+ return {printed,visual,predicted,predictionBasis:predicted?predictionBasis:historical?history!.basis:predictionBasis,candidate,effective,source,conflict};
 }
 // Older STEP responses populated assembly_parts with product-name metadata even
 // for a single measured solid. Keep real assembly rows and all purchase evidence.
@@ -315,9 +317,16 @@ export function fillMissingMaterialRates(rows:CostRow[],rates:RateItem[],materia
   const generic=!reviewText(row.item).trim()||/^material(?:\s*[—-]\s*review required)?$/i.test(row.item.trim());
   const item=materialRows.length===1&&generic&&reviewText(material).trim()?material.trim():row.item;
   if(String(row.rateSource||'').startsWith('Manual Override')){if(item===row.item)return row;changed=true;return {...row,item};}
-  if(row.rate>0&&item===row.item)return row;
-  const rate=matchingRate(rates,item);
-  if(!rate&&item===row.item)return row;
+  const matched=matchingRate(rates,item);
+  // A linked material rate must follow the master, including a disabled/zero rate.
+  const linked=row.rateId?rates.find(r=>r.id===row.rateId):undefined;
+  const validLinked=linked&&matchingRate([linked],item);
+  const rate=validLinked||matched;
+  if(row.rate>0&&item===row.item&&(!row.rateId||(!rates.length)||rate?.id===row.rateId&&row.rate===rate.price))return row;
+  if(!rate&&item===row.item){
+   if(row.rateId&&rates.length&&row.rate>0){changed=true;return {...row,rate:0,cost:0,rateSource:'Rate Master · missing, inactive or incompatible material rate'};}
+   return row;
+  }
   changed=true;
   return {...row,item,rate:rate?.price||0,rateId:rate?.id||null,rateSource:(rate?'Rate Master · Auto matched material':'Rate not configured / ambiguous')+(row.drawingQty?.includes('provisional')?' · '+row.drawingQty:''),criticalScore:rate?.critical_score??100,cost:row.costingQty*(rate?.price||0)};
  });
@@ -356,6 +365,29 @@ export function applyStockPricing(rows:CostRow[],input:AIExtraction,drawing:Draw
  if(/assembly|weldment|spool|manifold/i.test(form))return fallback();
  const p=(key:string)=>Number(reviewFieldValue(data,drawing,category,key))||0;
  const quantity=Number(drawing.quantity);if(!Number.isSafeInteger(quantity)||quantity<=0)return fallback();
+ // If blank size is incomplete, a confirmed/estimated net mass and matching
+ // sheet thickness still provide a provisional prorated cost. Do not pretend
+ // to know pieces-per-sheet, nesting or the physical purchase count.
+ if(['Sheet Metal','Plate Fabrication'].includes(category)&&!data.purchased_callouts?.length&&!data.assembly_weight_includes_purchased_parts&&!old.manualQuantity&&!manualRate){
+  const flat=category==='Sheet Metal'&&(p('flat_length_mm')>0||p('flat_width_mm')>0);
+  const l=p(flat?'flat_length_mm':'length_mm'),w=p(flat?'flat_width_mm':'width_mm');
+  const t=simpleReviewThickness(data,drawing,category),mass=reviewWeights(data,drawing,category).effective;
+  const compatibleGrade=materialIdentity(drawing.material);
+  const noKgRate=!matchingRate(rates,drawing.material)&&(!(old.rate>0)||!!old.stockUnitWeightKg);
+  if(noKgRate&&compatibleGrade&&mass>0&&t>0&&(!l||!w)&&!(data.bends?.length||/bend|fold|formed|enclosure/i.test(form))){
+   const options=rates.flatMap(r=>{
+    if(!r.active||r.category!=='MATERIAL'||r.unit!=='sheet'||materialIdentity(r.grade)!==compatibleGrade||!(r.price>0&&Number.isFinite(r.price)))return [];
+    const match=r.name.match(/^Stock Sheet (\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?) mm(?: \((?:Full|Half|Quarter|Custom)\))?$/);
+    const sl=Number(r.length_mm||match?.[1]),sw=Number(r.width_mm||match?.[2]),st=Number(r.thickness_mm||match?.[3]);
+    const density=Number(r.density_kg_m3)||stockDensity(drawing.material);
+    const stockKg=sl*sw*st*density/1e9;
+    if(!(sl>0&&sw>0&&st>0&&Number.isFinite(stockKg)&&stockKg>=mass)||Math.abs(st-t)>.001||Math.max(l,w)>Math.max(sl,sw))return [];
+    return [{r,stockKg,cost:mass*quantity/stockKg*r.price}];
+   }).sort((a,b)=>a.cost-b.cost||a.r.id.localeCompare(b.r.id));
+   const best=old.manualStockSelection?options.find(o=>o.r.id===old.rateId)||options[0]:options[0];
+   if(best){const {r,stockKg,cost}=best;const row:CostRow={id:'ai-material-stock',category:'MATERIAL',item:`${r.name} — ${r.grade}`,unit:'sheet',rate:r.price,rateId:r.id,costingQty:mass*quantity/stockKg,cost,confidence:'Estimated',criticalScore:r.critical_score,stockUnitWeightKg:stockKg,stockOrderQty:quantity,drawingQty:`${mass.toFixed(3)} kg/pc × ${quantity} · sheet fit pending`,rateSource:'Rate Master · provisional weight × sheet price / sheet weight; verify blank dimensions',...(old.manualStockSelection&&old.rateId===r.id?{manualStockSelection:true}:{})};return JSON.stringify(row)===JSON.stringify(old)?rows:rows.map(r=>r===old?row:r);}
+  }
+ }
  let shape='',l=0,w=0,t=0,od=0,area=0,profile='';
  if(['Sheet Metal','Plate Fabrication','CNC Machining'].includes(category)){
    if(data.purchased_callouts?.length||data.assembly_weight_includes_purchased_parts)return fallback();
@@ -414,4 +446,38 @@ export function applyStockPricing(rows:CostRow[],input:AIExtraction,drawing:Draw
  const row:CostRow={id:'ai-material-stock',category:'MATERIAL',item:`${rate.name} — ${rate.grade}`,unit:rate.unit,rate:price,rateId:rate.id,costingQty,cost:costingQty*price,confidence:'Estimated',criticalScore:rate.critical_score,stockUnitWeightKg:stockKg,stockCapacity:capacity,stockOrderQty:quantity, ...(explicitlySelected?{manualStockSelection:true}:{}), ...(matchingOverride&&old.manualQuantity?{manualQuantity:true}:{}),drawingQty:`${quantity} pc · ${capacity} pc/${rate.unit} · ${Math.ceil(quantity/capacity)} stock to buy${weightPricedSheet?` · ${pieceWeight.toFixed(3)} kg/pc`:""}`,rateSource:matchingOverride&&manualRate?old.rateSource:weightPricedSheet?"Rate Master · reviewed weight × sheet price / sheet weight · 3 mm fit gap; offcuts excluded":'Rate Master · allocated stock cost · 3 mm gap · provisional offcut reuse; verify stock/finish'};
  if(JSON.stringify(row)===JSON.stringify(old))return rows;
  return rows.map(r=>r===old?row:r);
+}
+
+
+// Guarantee an editable material obligation for complete manufacturing, even
+// when extraction misses the material line entirely. Keep explicit/BOM rows.
+export function ensureMaterialCost(rows:CostRow[],data:AIExtraction,drawing:DrawingDetails,category:string,scope:string,rates:RateItem[]):CostRow[]{
+ if(scope!=='Complete manufacturing'||category==='Standard Components'||category==='Review Required')return rows;
+ const material=rows.filter(r=>r.category.toUpperCase()==='MATERIAL');
+ if(!material.length)return ensureMaterialCost(reviewedMaterialRows(rows,data,drawing,category,scope,rates,stockDensity(drawing.material)),data,drawing,category,scope,rates);
+ if(material.length!==1)return rows;
+ const old=material[0];
+ if(old.manualQuantity||old.id.startsWith('manual-')||old.rateSource?.startsWith('Manual Override')||old.rateSource?.startsWith('Material Calculator')||old.stockUnitWeightKg)return rows;
+ const weight=reviewWeights(data,drawing,category);
+ const quantity=Number(drawing.quantity);
+ if(!['Sheet Metal','Plate Fabrication'].includes(category)&&data.weight_source!=='historical_prediction')return rows;
+ if(data.assembly_parts?.length||data.purchased_callouts?.length||data.assembly_weight_includes_purchased_parts||'raw_weight_kg' in (data.manufacturing_review_fields||{})||data.stock_role_conflicts?.length||weight.conflict)return rows;
+ if(!['kg','kgs','kilogram','kilograms'].includes(old.unit.toLowerCase().trim())||!Number.isSafeInteger(quantity)||quantity<1)return rows;
+ if(!reviewText(drawing.material).trim()||materialIdentity(old.item)!==materialIdentity(drawing.material))return rows;
+ const kg=weight.effective*quantity;
+ if(old.costingQty===kg&&old.cost===kg*old.rate)return rows;
+ return rows.map(r=>r===old?{...r,costingQty:kg,cost:kg*r.rate,drawingQty:kg>0?`${weight.effective.toFixed(3)} kg/pc × ${quantity} · ${weight.source}`:'Weight required',confidence:'Estimated'}:r);
+}
+
+// Final release checks apply to each drawing, not just the active tab.
+export function materialReleaseIssue(drawing:DrawingDetails,rows:CostRow[],category:string,scope:string):string{
+ const material=rows.filter(r=>r.category.toUpperCase()==='MATERIAL');
+ if(scope!=='Complete manufacturing'||category==='Standard Components')return '';
+ if(!reviewText(drawing.material).trim()||/^material$/i.test(drawing.material.trim()))return 'Material grade required';
+ if(drawing.weight_basis?.startsWith('Conflicting weight'))return 'Resolve conflicting weight sources';
+ if(!Number.isFinite(drawing.weight_kg)||drawing.weight_kg<=0)return 'Weight per piece required';
+ if(!Number.isSafeInteger(drawing.quantity)||drawing.quantity<=0)return 'Product quantity required';
+ if(!material.length)return 'Raw material cost required';
+ if(material.some(r=>!Number.isFinite(r.costingQty)||r.costingQty<=0||!Number.isFinite(r.rate)||r.rate<=0||!r.unit.trim()||!Number.isFinite(r.cost)||r.cost<=0||Math.abs(r.cost-r.rate*r.costingQty)>Math.max(.01,r.cost*.000001)))return 'Complete raw material quantity and rate';
+ return '';
 }

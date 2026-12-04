@@ -11,7 +11,7 @@ import { cleanExtractedFeatures, costInputMissing, costInputLabel } from "@/lib/
 import { showCostFeature, showCostThickness } from "@/lib/costSheetVisibility";
 import { reviewFeatureRows, purchasedReviewItems, fillMissingStandardRates } from "@/lib/reviewFeatures";
 import {synchronizeReviewDimensions, mergeCostSheetEngineeringEdit,preserveCostSheetMaterialRow} from "@/lib/costSheetReview";
-import { applyStockPricing, normalizeSingleSolidParts, repairMissingMaterialQuantity, fillMissingMaterialRates, resolvedDrawingMaterial, reviewedMaterialRows, stockDensity, matchingRate, reviewText, reviewPositive, stockFields, stockValue, reviewNeedsThickness, simpleReviewThickness, reviewFieldStatus, reviewWeights, reviewMaterialBasis, refreshCategoryPredictions, reviewFieldValue, simpleStockFields } from "@/lib/reviewCosting";
+import { ensureMaterialCost, materialReleaseIssue, applyStockPricing, normalizeSingleSolidParts, repairMissingMaterialQuantity, fillMissingMaterialRates, resolvedDrawingMaterial, reviewedMaterialRows, stockDensity, matchingRate, reviewText, reviewPositive, stockFields, stockValue, reviewNeedsThickness, simpleReviewThickness, reviewFieldStatus, reviewWeights, reviewMaterialBasis, refreshCategoryPredictions, reviewFieldValue, simpleStockFields } from "@/lib/reviewCosting";
 import { categories, scopes, scopedRows, categoryOf } from "@/lib/manufacturing";
 import { validQuotationCategory, categoryMismatch, categoryNeedsConfirmation } from "@/lib/quotationCategory";
 import { DrawingEvidenceDisclosure } from "@/components/DrawingEvidence";
@@ -899,8 +899,8 @@ function enrichPartSummary(result: AnalysisResponse): AnalysisResponse {
       base_weight_kg: Number(prediction.baseWeightKg.toFixed(3)),
       allowance_kg: 1,
       total_weight_kg: Number(prediction.totalWeightKg.toFixed(3)),
-      basis: prediction.basis,
-      source: authoritative ? "drawing_stated" : "geometry_prediction"
+      basis: raw.weight_source==="historical_prediction"&&raw.historical_weight?raw.historical_weight.basis:prediction.basis,
+      source: raw.weight_source==="historical_prediction"?"historical_prediction":authoritative ? "drawing_stated" : "geometry_prediction"
     } as typeof raw.weight_prediction;
   }
 
@@ -965,7 +965,7 @@ function enrichPartSummary(result: AnalysisResponse): AnalysisResponse {
     weight_kg: Number(reviewPositive(raw.weight_kg)) || Number(reviewPositive(result.drawing.weight_kg)) || 0
   };
 
-  const costingWeightKg = (raw.assembly_parts?.length || result.rows.filter(row=>row.category==="MATERIAL").length>1) ? 0 : Number(raw.weight_prediction?.total_weight_kg || 0);
+  const costingWeightKg = (raw.assembly_parts?.length || result.rows.filter(row=>row.category==="MATERIAL").length>1 || raw.weight_source==="historical_prediction" || ["Sheet Metal","Plate Fabrication"].includes(categoryOf(raw))) ? 0 : Number(raw.weight_prediction?.total_weight_kg || 0);
   const drawingWeightSource = String((raw.weight_prediction as { source?: string } | undefined)?.source || "") === "drawing_stated";
   let materialApplied = false;
   let nextRows = result.rows.map((row) => {
@@ -2836,6 +2836,8 @@ export default function Page() {
     setMsg(`Showing drawing ${target.drawing.drawing_no || target.file.name}.`);
   };
 
+  const releaseDrawing = (value:DrawingDetails,raw?:AIExtraction|null):DrawingDetails => ({...value,quotation_scope:raw?.quotation_scope||scopes[0],manufacturing_category:categoryOf(raw),weight_basis:reviewWeights(raw,value,categoryOf(raw)).conflict&&!raw?.manual_review_fields?.weight_kg?"Conflicting weight — review required":reviewWeights(raw,value,categoryOf(raw)).source});
+
   const currentBatchPayload = (): BatchQuoteItem[] => {
     const source = batchItemsRef.current.length
       ? batchItemsRef.current
@@ -2858,7 +2860,7 @@ export default function Page() {
             : item;
 
         return {
-          drawing: active.drawing,
+          drawing: releaseDrawing(active.drawing,active.analysis.ai_raw),
           rows: active.rows,
           summary: active.summary
         };
@@ -2866,10 +2868,18 @@ export default function Page() {
     }
 
     if (drawing) {
-      return [{ drawing, rows, summary: liveCostSummary }];
+      return [{ drawing:releaseDrawing(drawing,analysis?.ai_raw), rows, summary: liveCostSummary }];
     }
 
     return [];
+  };
+
+  const quotationMaterialIssue = (items=currentBatchPayload()) => {
+    for(const item of items){
+      const issue=materialReleaseIssue(item.drawing,item.rows,item.drawing.manufacturing_category||'Review Required',item.drawing.quotation_scope||scopes[0]);
+      if(issue)return `${item.drawing.drawing_no||item.drawing.description||'Drawing'}: ${issue}`;
+    }
+    return '';
   };
 
   const isBrowserFile = (value: unknown): value is File =>
@@ -3098,6 +3108,7 @@ export default function Page() {
       if(category==="Standard Components"&&scope===scopes[0])nextRows=nextRows.filter(row=>row.id.startsWith("bom-purchase-"));
       nextRows=reviewFeatureRows(nextRows,{...raw,manufacturing_category:category},result.drawing,scope,rates);
     }
+    nextRows=ensureMaterialCost(nextRows,raw,result.drawing,category,scope,rates);
     nextRows=fillMissingStandardRates(fillMissingMaterialRates(nextRows,rates,result.drawing.material),rates,result.drawing,category);
     if(!raw.review_saved&&!raw.review_draft_edited)nextRows=applyStockPricing(nextRows,raw,result.drawing,category,scope,rates);
     const calculated=calculateSummaryLocal(nextRows,{material_wastage_pct:result.summary?.material_wastage_pct??settings?.material_wastage_pct??emptySummary.material_wastage_pct,overhead_pct:result.summary?.overhead_pct??settings?.overhead_pct??emptySummary.overhead_pct,markup_pct:result.summary?.markup_pct??settings?.markup_pct??emptySummary.markup_pct,selling_price_override:null});
@@ -3457,6 +3468,7 @@ export default function Page() {
     }
 
     if (targetStep === 4) {
+      const materialIssue=quotationMaterialIssue();if(materialIssue){setMsg(materialIssue);return;}
       if (missingCostRateRows.length) {setMsg("Complete missing cost quantities and rates first.");return;}
       const materialRows = rows.filter((row) => String(row.category || "").toUpperCase() === "MATERIAL");
       const incompleteMaterial = materialRows.find((row) =>
@@ -3967,7 +3979,7 @@ export default function Page() {
       // Rebuild only this drawing's costs. Source-grounded operations remain;
       // geometry-dependent material and quantity are recalculated for the selection.
       const scoped = target === "Standard Components" && scope === scopes[0] ? base.filter(row=>row.id.startsWith("bom-purchase-")) : scopedRows(base,scope);
-      const nextRows = reviewFeatureRows(reviewedMaterialRows(scoped,raw,nextDrawing,target,scope,rates,stockDensity(nextDrawing.material)),raw,nextDrawing,scope,rates);
+      const nextRows = ensureMaterialCost(reviewFeatureRows(reviewedMaterialRows(scoped,raw,nextDrawing,target,scope,rates,stockDensity(nextDrawing.material)),raw,nextDrawing,scope,rates),raw,nextDrawing,target,scope,rates);
       const nextSummary = calculateSummaryLocal(nextRows, {material_wastage_override:commercialAmountOverrides.material_wastage, overhead_override:commercialAmountOverrides.overhead, markup_override:commercialAmountOverrides.markup, selling_price_override:finalPriceOverride});
       const nextAnalysis = {...result, drawing:nextDrawing, rows:nextRows, summary:nextSummary, ai_raw:{...raw,scope_base_rows:base,scope_applied:scope,category_applied:target}, dfm:undefined, bom:undefined};
       const nextWorkspace: BatchWorkspace = {id:activeBatchId || `${result.file_hash}-0`,file:selected,analysis:nextAnalysis,drawing:nextDrawing,rows:nextRows,summary:nextSummary};
@@ -4077,9 +4089,10 @@ export default function Page() {
   // Apply late-arriving Rate Master values to every unresolved material row.
   // Never substitute a different grade or overwrite an operator's negotiated rate.
   useEffect(() => {
-    if (!drawing || !analysis || !rows.length || busy) return;
+    if (!drawing || !analysis || busy) return;
     const repaired = fillMissingStandardRates(fillMissingMaterialRates(repairMissingMaterialQuantity(rows,analysis.ai_raw||{},drawing,categoryOf(analysis.ai_raw),analysis.ai_raw?.quotation_scope||scopes[0]), rates, drawing.material),rates,drawing,categoryOf(analysis.ai_raw));
-    const next=revisionSourceQuoteId ? repaired : applyStockPricing(repaired,analysis.ai_raw||{},drawing,categoryOf(analysis.ai_raw),analysis.ai_raw?.quotation_scope||scopes[0],rates);
+    const ensured=revisionSourceQuoteId?repaired:ensureMaterialCost(repaired,analysis.ai_raw||{},drawing,categoryOf(analysis.ai_raw),analysis.ai_raw?.quotation_scope||scopes[0],rates);
+    const next=revisionSourceQuoteId ? ensured : applyStockPricing(ensured,analysis.ai_raw||{},drawing,categoryOf(analysis.ai_raw),analysis.ai_raw?.quotation_scope||scopes[0],rates);
     if (next !== rows) void recalc(next);
   }, [drawing, analysis?.ai_raw, analysis?.file_hash, rates, rows, recalc, busy, revisionSourceQuoteId]);
 
@@ -4089,7 +4102,8 @@ export default function Page() {
     const updated=batchItemsRef.current.map(item=>{
       if(item.id===activeBatchId)return item;
       const repaired=fillMissingStandardRates(fillMissingMaterialRates(repairMissingMaterialQuantity(item.rows,item.analysis.ai_raw||{},item.drawing,categoryOf(item.analysis.ai_raw),item.analysis.ai_raw?.quotation_scope||scopes[0]),rates,item.drawing.material),rates,item.drawing,categoryOf(item.analysis.ai_raw));
-      const next=revisionSourceQuoteId ? repaired : applyStockPricing(repaired,item.analysis.ai_raw||{},item.drawing,categoryOf(item.analysis.ai_raw),item.analysis.ai_raw?.quotation_scope||scopes[0],rates);
+      const ensured=revisionSourceQuoteId?repaired:ensureMaterialCost(repaired,item.analysis.ai_raw||{},item.drawing,categoryOf(item.analysis.ai_raw),item.analysis.ai_raw?.quotation_scope||scopes[0],rates);
+      const next=revisionSourceQuoteId ? ensured : applyStockPricing(ensured,item.analysis.ai_raw||{},item.drawing,categoryOf(item.analysis.ai_raw),item.analysis.ai_raw?.quotation_scope||scopes[0],rates);
       if(next===item.rows)return item;
       changed=true;
       const nextSummary=calculateSummaryLocal(next,{material_wastage_pct:item.summary.material_wastage_pct,overhead_pct:item.summary.overhead_pct,markup_pct:item.summary.markup_pct,material_wastage_override:item.commercialAmountOverrides?.material_wastage,overhead_override:item.commercialAmountOverrides?.overhead,markup_override:item.commercialAmountOverrides?.markup,selling_price_override:null});
@@ -4131,6 +4145,7 @@ export default function Page() {
     let nextRows = reviewFeatureRows(reviewedMaterialRows(selectedRows, raw, nextDrawing, category, scope, rates, stockDensity(nextDrawing.material),!selectedMaterialRate),raw,nextDrawing,scope,rates);
     if (preserveCostEdits) nextRows=preserveCostSheetMaterialRow(rows,nextRows,reviewedEngineeringData||{},raw,drawing,nextDrawing);
     if (selectedMaterialRate) nextRows = nextRows.map(row => row.id === "reviewed-raw-material" ? {...row, rate: selectedMaterialRate.price, rateId: selectedMaterialRate.id, rateSource: "Manual Override · selected kg rate", criticalScore: selectedMaterialRate.critical_score, cost: row.costingQty * selectedMaterialRate.price} : row);
+    nextRows=ensureMaterialCost(nextRows,raw,nextDrawing,category,scope,rates);
     const synchronizedRaw = {...raw, scope_applied: scope, category_applied: category,
       ...(changedScope || category === "Standard Components" ? {scope_base_rows: baseRows} : {})};
     const costsChanged = nextRows.length!==rows.length || nextRows.some(row=>{const old=rows.find(r=>r.id===row.id);return !old||old.costingQty!==row.costingQty||old.rate!==row.rate||old.category!==row.category;});
@@ -4196,7 +4211,8 @@ export default function Page() {
     const scopedReviewRows = category === "Standard Components" && scope === scopes[0]
       ? rows.filter(row => row.id.startsWith("bom-purchase-"))
       : scopeChanged || wasStandard && categoryChanged ? scopedRows(baseRows, scope) : scopedRows(rows, scope);
-    const reviewRows = preserveCostSheetMaterialRow(rows,reviewFeatureRows(reviewedMaterialRows(scopedReviewRows, raw, reviewedDrawing, category, scope, rates, stockDensity(reviewedDrawing.material)),raw,reviewedDrawing,scope,rates),reviewedEngineeringData||{},raw,drawing,reviewedDrawing);
+    let reviewRows = preserveCostSheetMaterialRow(rows,reviewFeatureRows(reviewedMaterialRows(scopedReviewRows, raw, reviewedDrawing, category, scope, rates, stockDensity(reviewedDrawing.material)),raw,reviewedDrawing,scope,rates),reviewedEngineeringData||{},raw,drawing,reviewedDrawing);
+    reviewRows=ensureMaterialCost(reviewRows,raw,reviewedDrawing,category,scope,rates);
     setDrawing(reviewedDrawing);
     const reviewRaw = { ...raw, scope_applied: scope, category_applied: category,
       ...(scopeChanged || category === "Standard Components" ? {scope_base_rows: baseRows} : {}) };
@@ -4550,11 +4566,12 @@ export default function Page() {
     if (!drawing) return;
 
     const items = currentBatchPayload();
+    if(!status.toLowerCase().includes("draft")){const issue=quotationMaterialIssue(items);if(issue){setMsg(issue);return;}}
 
     if (items.length <= 1) {
       const quote = await api.saveQuote({
         customer,
-        drawing,
+        drawing:items[0]?.drawing||releaseDrawing(drawing,analysis?.ai_raw),
         rows,
         summary: liveCostSummary,
         status,
@@ -4614,7 +4631,7 @@ export default function Page() {
       if (items.length <= 1) {
         const saved = await api.saveQuote({
           customer,
-          drawing,
+          drawing:items[0]?.drawing||releaseDrawing(drawing,analysis?.ai_raw),
           rows,
           summary: liveCostSummary,
           status: revisionSourceQuoteId ? "Revised" : "Completed",
@@ -4798,13 +4815,14 @@ export default function Page() {
     if (missingCostRateRows.length) {setMsg("Complete missing material weights and rates before generating a quotation.");return;}
 
     const items = currentBatchPayload();
+    const materialIssue=quotationMaterialIssue(items);if(materialIssue){setMsg(materialIssue);return;}
     if(items.some(item=>!item.rows.length||item.rows.some(costInputMissing))){setMsg("Complete missing cost quantities and rates for every drawing before generating the quotation.");return;}
 
     if (items.length <= 1) {
       const quotationCadPreview = quotationCadPreviewRef.current;
 
       await api.exportPdf(
-        drawing,
+        items[0]?.drawing||releaseDrawing(drawing,analysis?.ai_raw),
         rows,
         liveCostSummary,
         customer,
@@ -6488,7 +6506,7 @@ export default function Page() {
                     <div><span>COMMERCIAL RELEASE</span><b>{premiumEstimate.margin.approval_role} approval · {premiumEstimate.lead_time.working_days} working days</b><small>{premiumEstimate.margin.approval_reason}</small></div>
                     <div className="premium-release-metrics"><span>Recommended {money(premiumEstimate.margin.recommended_sell)}</span><span>Margin {premiumEstimate.margin.gross_margin_pct.toFixed(1)}%</span></div>
                     <div className="premium-release-actions">
-                      <button type="button" className="mini save" onClick={() => void api.savePremiumApproval({ drawing_no: drawing.drawing_no, action: "approve", role: premiumEstimate.margin.approval_role, note: "Approved from quotation preview" }).then(() => setMsg("Quotation approval recorded."))}>Approve</button>
+                      <button type="button" className="mini save" onClick={() => {const issue=quotationMaterialIssue();if(issue){setMsg(issue);return;}void api.savePremiumApproval({ drawing_no: drawing.drawing_no, action: "approve", role: premiumEstimate.margin.approval_role, note: "Approved from quotation preview",items:currentBatchPayload() }).then(() => setMsg("Quotation approval recorded.")).catch(e=>setMsg(e instanceof Error?e.message:"Approval failed"));}}>Approve</button>
                       <button type="button" className="mini" onClick={() => void api.savePremiumApproval({ drawing_no: drawing.drawing_no, action: "revision", role: premiumEstimate.margin.approval_role, note: "Revision requested from quotation preview" }).then(() => setMsg("Quotation revision request recorded."))}>Revision</button>
                       <button type="button" className="mini delete" onClick={() => void api.savePremiumApproval({ drawing_no: drawing.drawing_no, action: "reject", role: premiumEstimate.margin.approval_role, note: "Rejected from quotation preview" }).then(() => setMsg("Quotation rejection recorded."))}>Reject</button>
                     </div>
@@ -6585,7 +6603,7 @@ export default function Page() {
                                   <td>{item.drawing.description}</td>
                                   <td>{item.drawing.material || "Review required"}</td>
                                   <td>{Number(item.drawing.thickness_mm || 0) > 0 ? `${Number(item.drawing.thickness_mm).toFixed(3)} mm` : "—"}</td>
-                                  <td>{Number(item.drawing.weight_kg || 0) > 0 ? `${Number(item.drawing.weight_kg).toFixed(3)} kg` : "—"}</td>
+                                  <td title={item.drawing.weight_basis}>{Number(item.drawing.weight_kg || 0) > 0 ? `${Number(item.drawing.weight_kg).toFixed(3)} kg` : "—"}{item.drawing.weight_basis?.startsWith("Historical")&&<small className="review-field-source">Estimated</small>}</td>
                                   <td>{Number(item.drawing.weight_kg)>0?`${(Number(item.drawing.weight_kg)*qty).toFixed(3)} kg`:"Input required"}</td>
                                   <td>{qty}</td>
                                   <td>{money(unitPrice)}</td>
@@ -6616,7 +6634,7 @@ export default function Page() {
                         </table>
                       </div>
 
-                      <div className="quote-info"><label>Drawing weight / piece (kg)<input type="number" min="0" step="any" value={drawing.weight_kg||""} placeholder="Enter weight" onChange={e=>{if(e.currentTarget.validity.valid)changeReviewField("weight_kg",Number(e.target.value)||0);}}/></label><div><small>Total net weight</small><b>{drawing.weight_kg>0?`${(drawing.weight_kg*drawing.quantity).toFixed(3)} kg`:"Input required"}</b></div><label>Material<input key={`${activeBatchId}:${drawing.material}`} defaultValue={drawing.material} disabled={rows.filter(r=>r.category==="MATERIAL").length>1} list="quotation-material-grades" placeholder="Enter material grade" onBlur={e=>{const value=e.currentTarget.value.trim();if(value && value!==drawing.material)editQuotationMaterial(value);else if(!value)e.currentTarget.value=drawing.material;}} onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur();}}/><datalist id="quotation-material-grades">{rates.filter(r=>r.active&&r.category==="MATERIAL"&&r.unit.toLowerCase()==="kg").map(r=><option key={r.id} value={rateChoiceLabel(r)}/>)}</datalist></label></div>
+                      <div className="quote-info"><label>Drawing weight / piece (kg){analysis?.ai_raw?.weight_source==="historical_prediction"&&<small className="review-field-source">Historical estimate</small>}<input type="number" min="0" step="any" value={drawing.weight_kg||""} placeholder="Enter weight" onChange={e=>{if(e.currentTarget.validity.valid)changeReviewField("weight_kg",Number(e.target.value)||0);}}/></label><div><small>Total net weight</small><b>{drawing.weight_kg>0?`${(drawing.weight_kg*drawing.quantity).toFixed(3)} kg`:"Input required"}</b></div><label>Material<input key={`${activeBatchId}:${drawing.material}`} defaultValue={drawing.material} disabled={rows.filter(r=>r.category==="MATERIAL").length>1} list="quotation-material-grades" placeholder="Enter material grade" onBlur={e=>{const value=e.currentTarget.value.trim();if(value && value!==drawing.material)editQuotationMaterial(value);else if(!value)e.currentTarget.value=drawing.material;}} onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur();}}/><datalist id="quotation-material-grades">{rates.filter(r=>r.active&&r.category==="MATERIAL"&&r.unit.toLowerCase()==="kg").map(r=><option key={r.id} value={rateChoiceLabel(r)}/>)}</datalist></label></div>
                       <div className="cost-grid-shell quotation-cost-editor">
                       <div className="cost-grid-title"><div><span>COST INPUTS · {drawing.drawing_no}</span><b>Editable Cost Rows</b></div><small>Select a drawing above. Edit Amount only when needed; the existing rate determines Cost Qty.</small></div>
                       <div className="ag-theme-quartz grid neat-grid">
